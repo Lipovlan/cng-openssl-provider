@@ -40,17 +40,25 @@ void *cng_signature_dupctx(void *ctx) {
     debug_printf("SIGNATURE> cng_signature_dupctx\n", DEBUG_TRACE, DEBUG_LEVEL);
     T_CNG_SIGNATURE_CTX *old_sig_ctx = ctx;
     T_CNG_SIGNATURE_CTX *new_sig_ctx = cng_signature_newctx(old_sig_ctx->provctx, old_sig_ctx->propq);
+    if (new_sig_ctx == NULL) { return NULL; }
 
     /* Copy hash handle */
     NTSTATUS s = BCryptDuplicateHash(old_sig_ctx->hash_handle, &new_sig_ctx->hash_handle, NULL, 0, 0);
-    if (s != STATUS_SUCCESS) { return NULL; }
+    if (s != STATUS_SUCCESS) {
+        free(new_sig_ctx);
+        return NULL;
+    }
 
     /* Copy Algorithm provider */
     new_sig_ctx->alg_identifier = old_sig_ctx->alg_identifier;
 
     /* Copy key data */
     new_sig_ctx->key = cng_keymgmt_dup(old_sig_ctx->key, OSSL_KEYMGMT_SELECT_ALL);
-    if (old_sig_ctx->key != NULL && new_sig_ctx->key == NULL) { return NULL; }
+    if (old_sig_ctx->key != NULL && new_sig_ctx->key == NULL) {
+        BCryptDestroyHash(new_sig_ctx->hash_handle);
+        free(new_sig_ctx);
+        return NULL;
+    }
 
     /* Copy information for BCryptSignHash */
     new_sig_ctx->sign_hash_flags = old_sig_ctx->sign_hash_flags;
@@ -193,13 +201,19 @@ int cng_signature_digest_sign_final(void *ctx, unsigned char *sig,
         /* Set correct padding */
         if (sig_ctx->sign_hash_flags == BCRYPT_PAD_PSS) {
             BCRYPT_PSS_PADDING_INFO *p = malloc(sizeof(BCRYPT_PSS_PADDING_INFO));
-            if (p == NULL){ return 0; }
+            if (p == NULL) {
+                free(hash_buffer);
+                return 0;
+            }
             p->pszAlgId = sig_ctx->alg_identifier;
             p->cbSalt = sig_ctx->pss_salt_len;
             padding_info = p;
         } else if (sig_ctx->sign_hash_flags == BCRYPT_PAD_PKCS1) {
             BCRYPT_PKCS1_PADDING_INFO *p = malloc(sizeof(BCRYPT_PKCS1_PADDING_INFO));
-            if (p == NULL){ return 0; }
+            if (p == NULL) {
+                free(hash_buffer);
+                return 0;
+            }
             p->pszAlgId = sig_ctx->alg_identifier;
             padding_info = p;
         } else {

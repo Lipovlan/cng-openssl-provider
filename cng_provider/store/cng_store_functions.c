@@ -96,12 +96,18 @@ int load_another_privkey_from_store_into_context(T_CNG_STORE_CTX *store_ctx) {
         }
         DWORD key_spec;
         BOOL caller_must_free;
-        NCRYPT_KEY_HANDLE tmp_key_handle;
+        NCRYPT_KEY_HANDLE tmp_key_handle = 0;
         BOOL retval = CryptAcquireCertificatePrivateKey(store_ctx->prev_key_cert_ctx,
                                                         CRYPT_ACQUIRE_PREFER_NCRYPT_KEY_FLAG,
                                                         NULL, &tmp_key_handle, &key_spec, &caller_must_free);
         if (retval != TRUE || key_spec != CERT_NCRYPT_KEY_SPEC || caller_must_free != TRUE) {
-            NCryptFreeObject(tmp_key_handle);
+            if (retval == TRUE && caller_must_free == TRUE) {
+                if (key_spec == CERT_NCRYPT_KEY_SPEC) {
+                    NCryptFreeObject(tmp_key_handle);
+                } else {
+                    CryptReleaseContext(tmp_key_handle, 0);
+                }
+            }
             continue;
         }
 
