@@ -55,6 +55,8 @@ const char *get_key_algorithm_name(T_CNG_KEY_TYPE type) {
     switch (type) {
         case CNG_KEY_TYPE_RSA:
             return "rsaEncryption";
+        case CNG_KEY_TYPE_EC:
+            return "EC";
         default:
             return NULL;
     }
@@ -111,7 +113,7 @@ int load_another_privkey_from_store_into_context(T_CNG_STORE_CTX *store_ctx) {
 
         T_CNG_KEY_TYPE key_type = cng_key_type_from_handle(tmp_key_handle);
         if (!get_key_algorithm_name(key_type)) {
-            debug_printf("STORE> Skipping non-RSA key\n", DEBUG_INFO, DEBUG_LEVEL);
+            debug_printf("STORE> Skipping key that is neither RSA nor EC\n", DEBUG_INFO, DEBUG_LEVEL);
             NCryptFreeObject(tmp_key_handle);
             continue;
         }

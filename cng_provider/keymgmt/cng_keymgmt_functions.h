@@ -50,8 +50,15 @@ OSSL_FUNC_keymgmt_export_types_fn cng_keymgmt_export_types;
 /* The same thing as export_types(), but for OpenSSL 3.2.0+ */
 OSSL_FUNC_keymgmt_export_types_ex_fn cng_keymgmt_export_types_ex;
 
-/* This function is purely advisory and optional */
-//OSSL_FUNC_keymgmt_query_operation_name_fn cng_keymgmt_query_operation_name;
+/* The signature algorithm to use with a key, needed for EC keys: their signatures are named ECDSA */
+OSSL_FUNC_keymgmt_query_operation_name_fn cng_keymgmt_query_operation_name_ec;
+
+/* The versions of the functions above for EC keys */
+OSSL_FUNC_keymgmt_get_params_fn cng_keymgmt_get_params_ec;
+OSSL_FUNC_keymgmt_gettable_params_fn cng_keymgmt_gettable_params_ec;
+OSSL_FUNC_keymgmt_export_fn cng_keymgmt_export_ec;
+OSSL_FUNC_keymgmt_export_types_fn cng_keymgmt_export_types_ec;
+OSSL_FUNC_keymgmt_export_types_ex_fn cng_keymgmt_export_types_ex_ec;
 
 /* These functions are needed when implementing key generation */
 //OSSL_FUNC_keymgmt_gen_init_fn cng_keymgmt_gen_init;
@@ -82,6 +89,7 @@ typedef struct s_cng_keymgmt_keydata {
 T_CNG_KEY_TYPE cng_key_type_from_handle(NCRYPT_KEY_HANDLE key);
 
 const OSSL_DISPATCH cng_keymgmt_functions[11];
+const OSSL_DISPATCH cng_keymgmt_ec_functions[12];
 
 /** Parameters we can provide through keymgmt_get_params() */
 static const OSSL_PARAM cng_keymgmt_param_types[] = {
@@ -100,6 +108,8 @@ static const OSSL_ALGORITHM cng_keymgmt[] = {
          */
         {"rsaEncryption", CNG_DEFAULT_ALG_PROPERTIES,
                 cng_keymgmt_functions, "CNG Provider RSA Implementation"},
-        /* Other algorithm names include (but are not limited to) ED25519, ED448, EC:id-ecPublicKey, DSA, X25519 */
+        {"EC:id-ecPublicKey", CNG_DEFAULT_ALG_PROPERTIES,
+                cng_keymgmt_ec_functions, "CNG Provider EC Implementation"},
+        /* Other algorithm names include (but are not limited to) ED25519, ED448, DSA, X25519 */
         {NULL, NULL, NULL}
 };
