@@ -11,9 +11,10 @@ The code is licensed under the MIT license, in case anybody would like to have e
 create an issue, and I'm going to try and find a solution.
 
 ## This providers functionality
-This provider allows retrieval of certificates and their associated RSA keys (other types will be skipped) stored in Windows system stores. Associated
-keys can be used to sign digests with SHA2-256, 386 and 512 using OpenSSL API (with the work being done by CNG so
-non-exportable private keys can be used as well).
+This provider allows retrieval of certificates and their associated RSA and EC keys (other key types will be skipped) stored in Windows system stores.
+EC keys on the curves P-256, P-384 and P-521 are supported, they are reported to OpenSSL as `prime256v1`, `secp384r1` and `secp521r1`. Associated
+keys can be used to sign digests with SHA2-256, 384 and 512 using OpenSSL API, with RSA (PKCS #1 v1.5 and PSS) or ECDSA (with the work being done by CNG so
+non-exportable private keys can be used as well), for example as the key of a TLS server or client.
 ## Usage of this provider
 To load this provider use the name `cng_provider` in either the `-provider` command line argument where supported or
 in `OSSL_PROVIDER_load()`. To maintain full functionality od OpenSSL, also load the `default` provider.
