@@ -106,6 +106,29 @@ wchar_t *get_key_name(T_CNG_KEYMGMT_KEYDATA *key) {
 }
 
 /**
+ * Translate the algorithm group of a CNG key into the kind of key
+ *
+ * @param key The key handle
+ * @return The kind of key, CNG_KEY_TYPE_UNKNOWN on error or for a kind this provider does not support
+ */
+T_CNG_KEY_TYPE cng_key_type_from_handle(NCRYPT_KEY_HANDLE key) {
+    DWORD size;
+    T_CNG_KEY_TYPE type = CNG_KEY_TYPE_UNKNOWN;
+    SECURITY_STATUS ss = NCryptGetProperty(key, NCRYPT_ALGORITHM_GROUP_PROPERTY, NULL, 0, &size, 0);
+    if (ss != ERROR_SUCCESS) { return type; }
+    wchar_t *group = malloc(size);
+    if (group == NULL) { return type; }
+    DWORD received_size;
+    ss = NCryptGetProperty(key, NCRYPT_ALGORITHM_GROUP_PROPERTY, (PBYTE) group, size, &received_size, 0);
+    if (ss == ERROR_SUCCESS) {
+        if (!wcscmp(group, NCRYPT_RSA_ALGORITHM_GROUP)) { type = CNG_KEY_TYPE_RSA; }
+        else if (!wcscmp(group, NCRYPT_ECDSA_ALGORITHM_GROUP)) { type = CNG_KEY_TYPE_EC; }
+    }
+    free(group);
+    return type;
+}
+
+/**
  * Create new provider side key object to be used with other KEYMGMT and SIGNATURE functions
  *
  * @param provctx Provider context, unused
@@ -116,6 +139,7 @@ void *cng_keymgmt_new(void *provctx) {
     T_CNG_KEYMGMT_KEYDATA *keydata = malloc(sizeof(T_CNG_KEYMGMT_KEYDATA));
     if (keydata == NULL) { return NULL; }
     keydata->windows_key_handle = 0;
+    keydata->key_type = CNG_KEY_TYPE_UNKNOWN;
     return keydata;
 }
 
@@ -136,6 +160,7 @@ void *cng_keymgmt_dup(const void *keydata_from, int selection) {
         free(new_keydata);
         return NULL;
     }
+    new_keydata->key_type = old_keydata->key_type;
     return new_keydata;
 }
 

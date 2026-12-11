@@ -46,34 +46,18 @@ void load_another_cert_from_store_into_context(T_CNG_STORE_CTX *store_ctx) {
 }
 
 /**
- * Translate CNG key handle into an OpenSSL key type name
+ * Translate the kind of a key into an OpenSSL key type name
  *
- * @param key The key handle
- * @return NULL on error or unknown key type, on success OpenSSL key type name
+ * @param type The kind of key
+ * @return NULL on unknown or unsupported key type, on success OpenSSL key type name
  */
-const char *get_key_algorithm_name(NCRYPT_KEY_HANDLE key) {
-    PBYTE out;
-    DWORD out_len;
-    SECURITY_STATUS ss;
-    const char *name = NULL;
-
-    /* Extract the NCrypt key type name */
-    ss = NCryptGetProperty(key, NCRYPT_ALGORITHM_GROUP_PROPERTY, NULL, 0, &out_len, 0);
-    if (ss != ERROR_SUCCESS) { return name; }
-    DWORD new_out_len;
-    out = malloc(out_len);
-    if (out == NULL) { return name; }
-    ss = NCryptGetProperty(key, NCRYPT_ALGORITHM_GROUP_PROPERTY, out, out_len, &new_out_len, 0);
-    if (ss != ERROR_SUCCESS) {
-        free(out);
-        return name;
+const char *get_key_algorithm_name(T_CNG_KEY_TYPE type) {
+    switch (type) {
+        case CNG_KEY_TYPE_RSA:
+            return "rsaEncryption";
+        default:
+            return NULL;
     }
-
-    /* Translate the NCrypt key type name into OpenSSL key type name */
-    if (!wcscmp((const unsigned short *) out, NCRYPT_RSA_ALGORITHM_GROUP))
-        name = "rsaEncryption";
-    free(out);
-    return name;
 }
 
 /**
@@ -125,14 +109,15 @@ int load_another_privkey_from_store_into_context(T_CNG_STORE_CTX *store_ctx) {
         NCRYPT_KEY_HANDLE tmp_key_handle;
         if (!acquire_private_key(store_ctx->prev_key_cert_ctx, 0, &tmp_key_handle)) { continue; }
 
-        const char *keytype = get_key_algorithm_name(tmp_key_handle);
-        if (!keytype) {
+        T_CNG_KEY_TYPE key_type = cng_key_type_from_handle(tmp_key_handle);
+        if (!get_key_algorithm_name(key_type)) {
             debug_printf("STORE> Skipping non-RSA key\n", DEBUG_INFO, DEBUG_LEVEL);
             NCryptFreeObject(tmp_key_handle);
             continue;
         }
 
         store_ctx->key->windows_key_handle = tmp_key_handle;
+        store_ctx->key->key_type = key_type;
         return 1;
     }
     return 0;
@@ -291,8 +276,10 @@ static int select_certificate_by_fingerprint(T_CNG_STORE_CTX *store_ctx) {
         store_ctx->priv_key_store_eof = 1;
         return 1;
     }
-    if (get_key_algorithm_name(key_handle)) {
+    T_CNG_KEY_TYPE key_type = cng_key_type_from_handle(key_handle);
+    if (get_key_algorithm_name(key_type)) {
         store_ctx->key->windows_key_handle = key_handle;
+        store_ctx->key->key_type = key_type;
     } else {
         NCryptFreeObject(key_handle);
         debug_printf("STORE> The certificate has no usable private key\n", DEBUG_INFO, DEBUG_LEVEL);
@@ -453,7 +440,7 @@ int load_another_private_key(T_CNG_STORE_CTX *store_ctx, OSSL_CALLBACK *object_c
     /* Sanity check */
     if (store_ctx->priv_key_store_eof) { return 0; }
 
-    const char *keytype = get_key_algorithm_name(store_ctx->key->windows_key_handle);
+    const char *keytype = get_key_algorithm_name(store_ctx->key->key_type);
     static const int object_type_pkey = OSSL_OBJECT_PKEY;
     OSSL_PARAM privkey_params[] = {
             /* This can be a OSSL_OBJECT_PARAM_REFERENCE instead of OSSL_OBJECT_PARAM_DATA */
