@@ -84,7 +84,22 @@ static int is_the_certificate(const loaded *l, const cng_test_identity *identity
     return same;
 }
 
-static int fingerprint_lookup(enum cng_test_key_type type, int machine, const char *key_name_in_openssl) {
+/* What the provider has to tell about a key it delivers */
+typedef struct {
+    enum cng_test_key_type type;
+    const char *key_type_name;
+    int bits;
+    int max_size;
+    const char *group;
+} key_case;
+
+static const key_case rsa_2048 = {CNG_TEST_RSA_2048, "RSA", 2048, 256, NULL};
+static const key_case rsa_3072 = {CNG_TEST_RSA_3072, "RSA", 3072, 384, NULL};
+static const key_case p256 = {CNG_TEST_P256, "EC", 256, 72, "P-256"};
+static const key_case p384 = {CNG_TEST_P384, "EC", 384, 104, "P-384"};
+static const key_case p521 = {CNG_TEST_P521, "EC", 521, 139, "P-521"};
+
+static int fingerprint_lookup(const key_case *kc, int machine) {
     int result = TEST_PASS;
     char hex[2 * CNG_TEST_FINGERPRINT_SIZE + 1];
     char uri[160];
@@ -92,7 +107,7 @@ static int fingerprint_lookup(enum cng_test_key_type type, int machine, const ch
     cng_test_identity *identity = NULL;
 
     if (machine && !cng_test_is_admin()) { return TEST_SKIP; }
-    identity = cng_test_identity_create(type, machine);
+    identity = cng_test_identity_create(kc->type, machine);
     CHECK(identity != NULL);
     CHECK(!cng_test_key_is_exportable(identity));
 
@@ -102,7 +117,16 @@ static int fingerprint_lookup(enum cng_test_key_type type, int machine, const ch
     CHECK(l.cert_count == 1);
     CHECK(l.key_count == 1);
     CHECK(is_the_certificate(&l, identity));
-    CHECK(EVP_PKEY_is_a(l.pkey, key_name_in_openssl));
+    CHECK(EVP_PKEY_is_a(l.pkey, kc->key_type_name));
+    CHECK(EVP_PKEY_get_bits(l.pkey) == kc->bits);
+    CHECK(EVP_PKEY_get_size(l.pkey) == kc->max_size);
+    if (kc->group != NULL) {
+        char group[32];
+        CHECK(EVP_PKEY_get_group_name(l.pkey, group, sizeof(group), NULL));
+        CHECK(strcmp(group, kc->group) == 0);
+    }
+    /* The key of the store and the key in the certificate are the same */
+    CHECK(EVP_PKEY_eq(l.pkey, X509_get0_pubkey(l.cert)) == 1);
 
 end:
     loaded_free(&l);
@@ -110,13 +134,13 @@ end:
     return result;
 }
 
-static int test_fingerprint_rsa_current_user(void) {
-    return fingerprint_lookup(CNG_TEST_RSA_2048, 0, "RSA");
-}
-
-static int test_fingerprint_rsa_local_machine(void) {
-    return fingerprint_lookup(CNG_TEST_RSA_2048, 1, "RSA");
-}
+static int test_fingerprint_rsa_2048_current_user(void) { return fingerprint_lookup(&rsa_2048, 0); }
+static int test_fingerprint_rsa_3072_current_user(void) { return fingerprint_lookup(&rsa_3072, 0); }
+static int test_fingerprint_rsa_local_machine(void) { return fingerprint_lookup(&rsa_2048, 1); }
+static int test_fingerprint_p256_current_user(void) { return fingerprint_lookup(&p256, 0); }
+static int test_fingerprint_p384_current_user(void) { return fingerprint_lookup(&p384, 0); }
+static int test_fingerprint_p521_current_user(void) { return fingerprint_lookup(&p521, 0); }
+static int test_fingerprint_p256_local_machine(void) { return fingerprint_lookup(&p256, 1); }
 
 static int test_fingerprint_upper_case(void) {
     int result = TEST_PASS;
@@ -224,8 +248,13 @@ static const struct {
     const char *name;
     int (*run)(void);
 } tests[] = {
-    {"fingerprint_rsa_current_user", test_fingerprint_rsa_current_user},
+    {"fingerprint_rsa_2048_current_user", test_fingerprint_rsa_2048_current_user},
+    {"fingerprint_rsa_3072_current_user", test_fingerprint_rsa_3072_current_user},
     {"fingerprint_rsa_local_machine", test_fingerprint_rsa_local_machine},
+    {"fingerprint_p256_current_user", test_fingerprint_p256_current_user},
+    {"fingerprint_p384_current_user", test_fingerprint_p384_current_user},
+    {"fingerprint_p521_current_user", test_fingerprint_p521_current_user},
+    {"fingerprint_p256_local_machine", test_fingerprint_p256_local_machine},
     {"fingerprint_upper_case", test_fingerprint_upper_case},
     {"fingerprint_not_found", test_fingerprint_not_found},
     {"fingerprint_malformed", test_fingerprint_malformed},
