@@ -131,7 +131,9 @@ void *cng_keymgmt_dup(const void *keydata_from, int selection) {
     debug_printf("KEYMGMT> cng_keymgmt_dup\n", DEBUG_TRACE, DEBUG_LEVEL);
     const T_CNG_KEYMGMT_KEYDATA *old_keydata = keydata_from;
     T_CNG_KEYMGMT_KEYDATA *new_keydata = cng_keymgmt_new(NULL); /* We do not use provider context in keys */
+    if (new_keydata == NULL) { return NULL; }
     if (!duplicate_key_handle(&old_keydata->windows_key_handle, &new_keydata->windows_key_handle)) {
+        free(new_keydata);
         return NULL;
     }
     return new_keydata;
@@ -253,6 +255,10 @@ int cng_keymgmt_export(void *keydata, int selection,
     T_CNG_KEYMGMT_KEYDATA *cng_keydata = (T_CNG_KEYMGMT_KEYDATA *) keydata;
     OSSL_PARAM *p = NULL;
     OSSL_PARAM params[3];
+    PBYTE public_blob = NULL;
+    unsigned char *rsa_public_exp_little_endian = NULL;
+    unsigned char *rsa_modulus_little_endian = NULL;
+    int ret;
 
     if (selection & OSSL_KEYMGMT_SELECT_PRIVATE_KEY) {
         debug_printf("KEYMGMT> Somebody wants private key exported\n", DEBUG_ALL, DEBUG_LEVEL);
@@ -267,7 +273,7 @@ int cng_keymgmt_export(void *keydata, int selection,
                                              &public_blob_size, 0);
         if (ss != ERROR_SUCCESS) { return 0; }
         DWORD publicBlobExpectedSize = public_blob_size;
-        PBYTE public_blob = malloc(public_blob_size);
+        public_blob = malloc(public_blob_size);
         if (public_blob == NULL) { return 0; }
         ss = NCryptExportKey(cng_keydata->windows_key_handle, 0, BCRYPT_RSAPUBLIC_BLOB, NULL, public_blob,
                              publicBlobExpectedSize, &public_blob_size, 0);
@@ -278,13 +284,13 @@ int cng_keymgmt_export(void *keydata, int selection,
         BCRYPT_RSAKEY_BLOB *pb = (BCRYPT_RSAKEY_BLOB *) public_blob;
 
         /* The endianness of CNG is opposite to what OpenSSL uses, reverse it first */
-        unsigned char *rsa_public_exp_little_endian = duplicate_buffer_in_reverse(
+        rsa_public_exp_little_endian = duplicate_buffer_in_reverse(
                 public_blob + sizeof(BCRYPT_RSAKEY_BLOB), pb->cbPublicExp);
         if (rsa_public_exp_little_endian == NULL) {
             free(public_blob);
             return 0;
         }
-        unsigned char *rsa_modulus_little_endian = duplicate_buffer_in_reverse(
+        rsa_modulus_little_endian = duplicate_buffer_in_reverse(
                 public_blob + sizeof(BCRYPT_RSAKEY_BLOB) + pb->cbPublicExp, pb->cbModulus);
         if (rsa_modulus_little_endian == NULL) {
             free(public_blob);
@@ -309,7 +315,11 @@ int cng_keymgmt_export(void *keydata, int selection,
         if (p == NULL) { return 0; }
     }
 
-    return param_cb(p, cbarg);
+    ret = param_cb(p, cbarg);
+    free(public_blob);
+    free(rsa_public_exp_little_endian);
+    free(rsa_modulus_little_endian);
+    return ret;
 }
 
 /**

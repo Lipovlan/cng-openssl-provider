@@ -30,7 +30,7 @@ after the store name an optional store location can be specified by using the `@
 
 Currently supported are:
 ```
-currentmachine
+currentuser
 localmachine
 ```
 
