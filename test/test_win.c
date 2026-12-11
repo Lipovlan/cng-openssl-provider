@@ -19,13 +19,15 @@ struct cng_test_identity {
 static const struct {
     LPCWSTR algorithm;
     DWORD rsa_bits;
+    LPCWSTR curve;
     LPCSTR signature_oid;
 } kinds[] = {
-    {BCRYPT_RSA_ALGORITHM, 2048, szOID_RSA_SHA256RSA},
-    {BCRYPT_RSA_ALGORITHM, 3072, szOID_RSA_SHA256RSA},
-    {BCRYPT_ECDSA_P256_ALGORITHM, 0, szOID_ECDSA_SHA256},
-    {BCRYPT_ECDSA_P384_ALGORITHM, 0, szOID_ECDSA_SHA384},
-    {BCRYPT_ECDSA_P521_ALGORITHM, 0, szOID_ECDSA_SHA512},
+    {BCRYPT_RSA_ALGORITHM, 2048, NULL, szOID_RSA_SHA256RSA},
+    {BCRYPT_RSA_ALGORITHM, 3072, NULL, szOID_RSA_SHA256RSA},
+    {BCRYPT_ECDSA_P256_ALGORITHM, 0, NULL, szOID_ECDSA_SHA256},
+    {BCRYPT_ECDSA_P384_ALGORITHM, 0, NULL, szOID_ECDSA_SHA384},
+    {BCRYPT_ECDSA_P521_ALGORITHM, 0, NULL, szOID_ECDSA_SHA512},
+    {BCRYPT_ECDSA_ALGORITHM, 0, L"secP256k1", szOID_ECDSA_SHA256},
 };
 
 static HCERTSTORE open_my_store(DWORD location) {
@@ -65,6 +67,12 @@ cng_test_identity *cng_test_identity_create(enum cng_test_key_type type, int mac
         DWORD bits = kinds[type].rsa_bits;
         if (NCryptSetProperty(key, NCRYPT_LENGTH_PROPERTY, (PBYTE) &bits, sizeof(bits), NCRYPT_PERSIST_FLAG)
             != ERROR_SUCCESS) { goto end; }
+    }
+    if (kinds[type].curve != NULL) {
+        if (NCryptSetProperty(key, NCRYPT_ECC_CURVE_NAME_PROPERTY, (PBYTE) kinds[type].curve,
+                              (DWORD) ((wcslen(kinds[type].curve) + 1) * sizeof(WCHAR)), 0) != ERROR_SUCCESS) {
+            goto end;
+        }
     }
     if (NCryptFinalizeKey(key, NCRYPT_SILENT_FLAG) != ERROR_SUCCESS) { goto end; }
 

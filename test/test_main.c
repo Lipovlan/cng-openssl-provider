@@ -7,6 +7,9 @@
 
 #include <stdio.h>
 #include <string.h>
+#ifdef _DEBUG
+#include <crtdbg.h>
+#endif
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/provider.h>
@@ -440,6 +443,176 @@ HANDSHAKE_TEST(rsa_server_ec_client_tls12, rsa_2048, p256, TLS1_2_VERSION, 0)
 HANDSHAKE_TEST(p256_tls13_machine_server, p256, p256, TLS1_3_VERSION, 1)
 HANDSHAKE_TEST(rsa_tls12_machine_server, rsa_2048, rsa_2048, TLS1_2_VERSION, 1)
 
+/* Everything that a store delivers, when it is read without a fingerprint */
+#define LISTING_MAX 1024
+
+typedef struct {
+    X509 *certs[LISTING_MAX];
+    int cert_count;
+    EVP_PKEY *keys[LISTING_MAX];
+    int key_count;
+} listing;
+
+static void listing_free(listing *l) {
+    for (int i = 0; i < l->cert_count; ++i) { X509_free(l->certs[i]); }
+    for (int i = 0; i < l->key_count; ++i) { EVP_PKEY_free(l->keys[i]); }
+    memset(l, 0, sizeof(*l));
+}
+
+static int load_listing(const char *uri, listing *l) {
+    memset(l, 0, sizeof(*l));
+    OSSL_STORE_CTX *store = OSSL_STORE_open_ex(uri, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+    if (store == NULL) { return 0; }
+    while (!OSSL_STORE_eof(store)) {
+        OSSL_STORE_INFO *info = OSSL_STORE_load(store);
+        if (info == NULL) { break; }
+        int type = OSSL_STORE_INFO_get_type(info);
+        if (type == OSSL_STORE_INFO_CERT && l->cert_count < LISTING_MAX) {
+            l->certs[l->cert_count++] = OSSL_STORE_INFO_get1_CERT(info);
+        } else if (type == OSSL_STORE_INFO_PKEY && l->key_count < LISTING_MAX) {
+            l->keys[l->key_count++] = OSSL_STORE_INFO_get1_PKEY(info);
+        }
+        OSSL_STORE_INFO_free(info);
+    }
+    OSSL_STORE_close(store);
+    return 1;
+}
+
+/* The certificate of the identity as the listing has it, or NULL */
+static X509 *listing_cert(const listing *l, const cng_test_identity *identity) {
+    unsigned long der_length;
+    const unsigned char *der = cng_test_identity_der(identity, &der_length);
+    for (int i = 0; i < l->cert_count; ++i) {
+        unsigned char *cert_der = NULL;
+        int length = i2d_X509(l->certs[i], &cert_der);
+        int same = length > 0 && (unsigned long) length == der_length && memcmp(cert_der, der, der_length) == 0;
+        OPENSSL_free(cert_der);
+        if (same) { return l->certs[i]; }
+    }
+    return NULL;
+}
+
+/* The key of the listing that belongs to the certificate, or NULL */
+static EVP_PKEY *listing_key_of(const listing *l, X509 *cert) {
+    for (int i = 0; i < l->key_count; ++i) {
+        if (EVP_PKEY_eq(l->keys[i], X509_get0_pubkey(cert)) == 1) { return l->keys[i]; }
+    }
+    /* Comparing keys of different kinds puts an error on the queue */
+    ERR_clear_error();
+    return NULL;
+}
+
+/* A store with keys of several kinds and a certificate whose key is gone: all of it is delivered where possible */
+static int enumeration(int machine) {
+    int result = TEST_PASS;
+    listing l = {0};
+    cng_test_identity *rsa = NULL, *ec = NULL, *ec_384 = NULL, *without_key = NULL;
+    X509 *cert;
+    EVP_PKEY *key;
+
+    if (machine && !cng_test_is_admin()) { return TEST_SKIP; }
+    rsa = cng_test_identity_create(CNG_TEST_RSA_2048, machine);
+    ec = cng_test_identity_create(CNG_TEST_P256, machine);
+    ec_384 = cng_test_identity_create(CNG_TEST_P384, machine);
+    without_key = cng_test_identity_create(CNG_TEST_RSA_2048, machine);
+    CHECK(rsa != NULL && ec != NULL && ec_384 != NULL && without_key != NULL);
+    cng_test_identity_delete_key(without_key);
+
+    CHECK(load_listing(machine ? "cng://MY@localmachine" : "cng://MY@currentuser", &l));
+
+    cert = listing_cert(&l, rsa);
+    CHECK(cert != NULL);
+    key = listing_key_of(&l, cert);
+    CHECK(key != NULL && EVP_PKEY_is_a(key, "RSA") && EVP_PKEY_get_bits(key) == 2048);
+
+    cert = listing_cert(&l, ec);
+    CHECK(cert != NULL);
+    key = listing_key_of(&l, cert);
+    CHECK(key != NULL && EVP_PKEY_is_a(key, "EC") && EVP_PKEY_get_bits(key) == 256);
+
+    cert = listing_cert(&l, ec_384);
+    CHECK(cert != NULL);
+    key = listing_key_of(&l, cert);
+    CHECK(key != NULL && EVP_PKEY_is_a(key, "EC") && EVP_PKEY_get_bits(key) == 384);
+
+    /* The certificate is there, its key is not */
+    cert = listing_cert(&l, without_key);
+    CHECK(cert != NULL);
+    CHECK(listing_key_of(&l, cert) == NULL);
+
+    /* Whatever else the store holds, the keys that come out are of the kinds that the provider supports */
+    for (int i = 0; i < l.key_count; ++i) {
+        CHECK(EVP_PKEY_is_a(l.keys[i], "RSA") || EVP_PKEY_is_a(l.keys[i], "EC"));
+    }
+
+end:
+    listing_free(&l);
+    cng_test_identity_destroy(rsa);
+    cng_test_identity_destroy(ec);
+    cng_test_identity_destroy(ec_384);
+    cng_test_identity_destroy(without_key);
+    return result;
+}
+
+static int test_enumeration_current_user(void) { return enumeration(0); }
+static int test_enumeration_local_machine(void) { return enumeration(1); }
+
+/* A key on a curve that the provider does not support is left out and does not disturb the other certificates */
+static int unsupported_curve(int machine) {
+    int result = TEST_PASS;
+    char hex[2 * CNG_TEST_FINGERPRINT_SIZE + 1];
+    char uri[160];
+    const char *location = machine ? "localmachine" : "currentuser";
+    loaded l = {0};
+    listing all = {0};
+    cng_test_identity *unsupported = NULL, *supported = NULL;
+    X509 *cert;
+    EVP_PKEY *key;
+
+    if (machine && !cng_test_is_admin()) { return TEST_SKIP; }
+    unsupported = cng_test_identity_create(CNG_TEST_SECP256K1, machine);
+    if (unsupported == NULL) {
+        printf("The system has no key on the curve secp256k1\n");
+        return TEST_SKIP;
+    }
+    supported = cng_test_identity_create(CNG_TEST_P256, machine);
+    CHECK(supported != NULL);
+
+    /* Selected by its fingerprint: the certificate, without a key */
+    cng_test_identity_fingerprint_hex(unsupported, hex);
+    make_uri(uri, sizeof(uri), location, hex);
+    CHECK(load_store(uri, &l));
+    CHECK(l.cert_count == 1 && l.key_count == 0);
+    CHECK(is_the_certificate(&l, unsupported));
+    loaded_free(&l);
+
+    /* The other one is not affected */
+    cng_test_identity_fingerprint_hex(supported, hex);
+    make_uri(uri, sizeof(uri), location, hex);
+    CHECK(load_store(uri, &l));
+    CHECK(l.cert_count == 1 && l.key_count == 1);
+
+    /* Enumerated, both certificates are there, only one key */
+    CHECK(load_listing(machine ? "cng://MY@localmachine" : "cng://MY@currentuser", &all));
+    cert = listing_cert(&all, unsupported);
+    CHECK(cert != NULL);
+    CHECK(listing_key_of(&all, cert) == NULL);
+    cert = listing_cert(&all, supported);
+    CHECK(cert != NULL);
+    key = listing_key_of(&all, cert);
+    CHECK(key != NULL && EVP_PKEY_is_a(key, "EC"));
+
+end:
+    loaded_free(&l);
+    listing_free(&all);
+    cng_test_identity_destroy(unsupported);
+    cng_test_identity_destroy(supported);
+    return result;
+}
+
+static int test_unsupported_curve_current_user(void) { return unsupported_curve(0); }
+static int test_unsupported_curve_local_machine(void) { return unsupported_curve(1); }
+
 #define T(name) {#name, test_##name}
 
 static const struct {
@@ -465,12 +638,16 @@ static const struct {
     T(tls_rsa_tls12), T(tls_rsa_tls13), T(tls_p256_tls12), T(tls_p256_tls13), T(tls_p384_tls12), T(tls_p384_tls13),
     T(tls_p521_tls12), T(tls_p521_tls13), T(tls_ec_server_rsa_client_tls13), T(tls_rsa_server_ec_client_tls12),
     T(tls_p256_tls13_machine_server), T(tls_rsa_tls12_machine_server),
+    T(enumeration_current_user), T(enumeration_local_machine),
+    T(unsupported_curve_current_user), T(unsupported_curve_local_machine),
 };
 
 int main(int argc, char **argv) {
     int failed = 0, skipped = 0, run = 0;
 
-    if (OSSL_PROVIDER_load(NULL, "default") == NULL || OSSL_PROVIDER_load(NULL, "cng_provider") == NULL) {
+    OSSL_PROVIDER *default_provider = OSSL_PROVIDER_load(NULL, "default");
+    OSSL_PROVIDER *cng_provider = OSSL_PROVIDER_load(NULL, "cng_provider");
+    if (default_provider == NULL || cng_provider == NULL) {
         fprintf(stderr, "Cannot load the providers; OPENSSL_MODULES has to name the folder of cng_provider.dll\n");
         ERR_print_errors_fp(stderr);
         return TEST_FAIL;
@@ -496,5 +673,18 @@ int main(int argc, char **argv) {
         }
     }
     printf("%d run, %d failed, %d skipped\n", run, failed, skipped);
+
+#ifdef _DEBUG
+    /* Memory of the provider that was not freed. The debug heap is shared with the provider. */
+    OSSL_PROVIDER_unload(cng_provider);
+    OSSL_PROVIDER_unload(default_provider);
+    OPENSSL_cleanup();
+    _CrtSetReportMode(_CRT_WARN, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_WARN, _CRTDBG_FILE_STDERR);
+    if (_CrtDumpMemoryLeaks()) {
+        printf("FAIL memory leaks\n");
+        failed++;
+    }
+#endif
     return failed ? TEST_FAIL : TEST_PASS;
 }
