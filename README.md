@@ -34,6 +34,12 @@ currentuser
 localmachine
 ```
 
+After the store location a certificate can be selected by its SHA-256 fingerprint, written as 64 hexadecimal digits. The store
+then delivers only that certificate and its private key, whatever else the system store holds:
+```
+cng://MY@localmachine/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+```
+
 ## Example commandline usage
 ```
 openssl s_client -provider cng_provider -provider default -connect certificate-required-website.example.com:443 -cert cng://MY@currentuser
@@ -41,6 +47,13 @@ openssl s_client -provider cng_provider -provider default -connect certificate-r
 ## Example in-code usage
 An example of how one might write code with this provider, that loads a specific certificate from the Windows store,
 can be found in the `client` folder.
+
+## Tests
+The tests create keys and certificates in the `MY` store of the current user and of the local machine (the latter only
+when run as administrator, otherwise those tests are skipped), use them through the provider, and delete them again.
+Run `ctest` in the build directory after building. The tests find the provider through `OPENSSL_MODULES`, which CTest sets,
+and, if OpenSSL is linked dynamically, the OpenSSL DLLs have to be in the `PATH`. Switch the tests off with
+`-DCNG_PROVIDER_BUILD_TESTS=OFF`.
 
 ## Prerequisites for usage: 
   * OpenSSL 3.0.0+ (should be 3.2.0 compatible as well)

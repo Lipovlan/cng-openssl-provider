@@ -22,6 +22,12 @@ find_package(OpenSSL 3.0 REQUIRED)
 add_subdirectory(cng_provider)
 add_subdirectory(client)
 
+option(CNG_PROVIDER_BUILD_TESTS "Build the tests" ON)
+if(CNG_PROVIDER_BUILD_TESTS)
+  enable_testing()
+  add_subdirectory(test)
+endif()
+
 
 # do not use add_compile_options, include_directories, link_directories, link_libraries as they are dir level commands
 
