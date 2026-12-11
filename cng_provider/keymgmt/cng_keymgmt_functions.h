@@ -65,10 +65,21 @@ OSSL_FUNC_keymgmt_export_types_ex_fn cng_keymgmt_export_types_ex;
 //OSSL_FUNC_keymgmt_import_fn cng_keymgmt_import;
 //OSSL_FUNC_keymgmt_import_types_fn cng_keymgmt_import_types;
 
+/* The kinds of keys of the Windows store this provider knows */
+typedef enum e_cng_key_type {
+    CNG_KEY_TYPE_UNKNOWN = 0,
+    CNG_KEY_TYPE_RSA,
+    CNG_KEY_TYPE_EC
+} T_CNG_KEY_TYPE;
+
 /* Our provider side key object data type */
 typedef struct s_cng_keymgmt_keydata {
     NCRYPT_KEY_HANDLE windows_key_handle;
+    T_CNG_KEY_TYPE key_type;
 } T_CNG_KEYMGMT_KEYDATA;
+
+/* Find out the kind of a Windows key from its algorithm group */
+T_CNG_KEY_TYPE cng_key_type_from_handle(NCRYPT_KEY_HANDLE key);
 
 const OSSL_DISPATCH cng_keymgmt_functions[11];
 
