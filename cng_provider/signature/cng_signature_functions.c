@@ -54,13 +54,8 @@ void *cng_signature_dupctx(void *ctx) {
     /* Copy Algorithm provider */
     new_sig_ctx->alg_identifier = old_sig_ctx->alg_identifier;
 
-    /* Copy key data */
-    new_sig_ctx->key = cng_keymgmt_dup(old_sig_ctx->key, OSSL_KEYMGMT_SELECT_ALL);
-    if (old_sig_ctx->key != NULL && new_sig_ctx->key == NULL) {
-        BCryptDestroyHash(new_sig_ctx->hash_handle);
-        free(new_sig_ctx);
-        return NULL;
-    }
+    /* The key belongs to OpenSSL, which keeps it for as long as any context that uses it, so share it */
+    new_sig_ctx->key = old_sig_ctx->key;
 
     /* Copy information for BCryptSignHash */
     new_sig_ctx->sign_hash_flags = old_sig_ctx->sign_hash_flags;
