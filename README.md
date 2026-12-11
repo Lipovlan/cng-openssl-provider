@@ -88,6 +88,11 @@ cmake --build ./custom-build-directory --target client
 
 The install path is set in CMakeLists.txt with `CMAKE_INSTALL_PREFIX` variable.
 
+### Linking OpenSSL dynamically
+By default the provider is linked against static OpenSSL libraries. To link against the OpenSSL DLLs instead (for example
+OpenSSL built without `no-shared`, or a vcpkg installation), configure with `-DCNG_PROVIDER_STATIC_OPENSSL=OFF`. The provider
+then loads the same OpenSSL DLLs as the process that loads it.
+
 ### x86 compilation
 Make sure you compile OpenSSL in `x86` mode and have it installed. Use `amd64_x86` for `vcvarsall.bat` and `VC-WIN32` for `perl Configure`.
 Change the appropriate install directory and OpenSSL location in `CMakeLists.txt`.
