@@ -12,7 +12,9 @@ enum cng_test_key_type {
     CNG_TEST_RSA_3072,
     CNG_TEST_P256,
     CNG_TEST_P384,
-    CNG_TEST_P521
+    CNG_TEST_P521,
+    /* A curve that the provider does not support; the system may not have it, then creating the identity fails */
+    CNG_TEST_SECP256K1
 };
 
 typedef struct cng_test_identity cng_test_identity;
