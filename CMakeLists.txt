@@ -3,7 +3,9 @@ project(OpenSSL_Provider C)
 
 set(CMAKE_C_STANDARD 99)
 
-if(WIN32)
+option(CNG_PROVIDER_STATIC_OPENSSL "Link OpenSSL statically on Windows" ON)
+
+if(WIN32 AND CNG_PROVIDER_STATIC_OPENSSL)
   # Unfortunately, FindOpenSSL.cmake doesn't give satisfactory results
   # on Windows.  It adds the OpenSSL libraries with the type UNKNOWN,
   # which excludes any possibility to declare the associated DLL.
