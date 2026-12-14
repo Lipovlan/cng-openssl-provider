@@ -1,5 +1,5 @@
 add_executable(cng_provider_test test_main.c test_win.c)
-target_link_libraries(cng_provider_test PRIVATE OpenSSL::Crypto ncrypt crypt32)
+target_link_libraries(cng_provider_test PRIVATE OpenSSL::SSL OpenSSL::Crypto ncrypt crypt32)
 add_dependencies(cng_provider_test cng_provider)
 
 # The provider is loaded from the folder it was built in

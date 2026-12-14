@@ -161,7 +161,7 @@ T_CNG_KEY_TYPE cng_key_type_from_handle(NCRYPT_KEY_HANDLE key) {
  * @param key_length Receives the RSA modulus size or the size of the EC curve, in bits
  * @return One on success, zero on error
  */
-static int get_key_length(T_CNG_KEYMGMT_KEYDATA *key, DWORD *key_length) {
+int cng_get_key_length(T_CNG_KEYMGMT_KEYDATA *key, DWORD *key_length) {
     DWORD received_bytes;
     SECURITY_STATUS ss = NCryptGetProperty(key->windows_key_handle, NCRYPT_LENGTH_PROPERTY, (PBYTE) key_length,
                                            sizeof(*key_length), &received_bytes, 0);
@@ -250,7 +250,7 @@ int cng_keymgmt_get_params(void *keydata, OSSL_PARAM params[]) {
 //    }
     OSSL_PARAM *p;
     DWORD key_length;
-    if (!get_key_length(key, &key_length)) { return 0; }
+    if (!cng_get_key_length(key, &key_length)) { return 0; }
     p = OSSL_PARAM_locate(params, OSSL_PKEY_PARAM_BITS);
     /* The value should be the cryptographic length of the cryptosystem to which the key belongs, in bits.
      * The definition of cryptographic length is specific to the key cryptosystem. */
@@ -434,7 +434,7 @@ static int ecCurveSizeToStrengthBits(DWORD curve_bits) {
  * @param curve_bits Size of the curve in bits
  * @return Maximum number of bytes of the signature
  */
-static int ecdsaMaxSignatureSize(DWORD curve_bits) {
+int cng_ecdsa_max_signature_size(DWORD curve_bits) {
     /* Two INTEGERs of the size of the order, in a SEQUENCE. The sign byte is needed when the top bit is used */
     DWORD integer_content = (curve_bits + 7) / 8 + (curve_bits % 8 == 0 ? 1 : 0);
     DWORD integer_size = 1 + (integer_content < 128 ? 1 : 2) + integer_content;
@@ -472,13 +472,13 @@ static int export_ec_public_key(T_CNG_KEYMGMT_KEYDATA *key, const char **group_n
     }
     switch (header->dwMagic) {
         case BCRYPT_ECDSA_PUBLIC_P256_MAGIC:
-            *group_name = "P-256";
+            *group_name = "prime256v1";
             break;
         case BCRYPT_ECDSA_PUBLIC_P384_MAGIC:
-            *group_name = "P-384";
+            *group_name = "secp384r1";
             break;
         case BCRYPT_ECDSA_PUBLIC_P521_MAGIC:
-            *group_name = "P-521";
+            *group_name = "secp521r1";
             break;
         default:
             /* Other curves, for example the ones that Windows names generic */
@@ -520,14 +520,14 @@ int cng_keymgmt_get_params_ec(void *keydata, OSSL_PARAM params[]) {
     debug_printf("KEYMGMT> cng_keymgmt_get_params_ec\n", DEBUG_TRACE, DEBUG_LEVEL);
     OSSL_PARAM *p;
     DWORD key_length;
-    if (!get_key_length(key, &key_length)) { return 0; }
+    if (!cng_get_key_length(key, &key_length)) { return 0; }
 
     p = OSSL_PARAM_locate(params, OSSL_PKEY_PARAM_BITS);
     if (p != NULL && !OSSL_PARAM_set_int(p, (int) key_length)) { return 0; }
     p = OSSL_PARAM_locate(params, OSSL_PKEY_PARAM_SECURITY_BITS);
     if (p != NULL && !OSSL_PARAM_set_int(p, ecCurveSizeToStrengthBits(key_length))) { return 0; }
     p = OSSL_PARAM_locate(params, OSSL_PKEY_PARAM_MAX_SIZE);
-    if (p != NULL && !OSSL_PARAM_set_int(p, ecdsaMaxSignatureSize(key_length))) { return 0; }
+    if (p != NULL && !OSSL_PARAM_set_int(p, cng_ecdsa_max_signature_size(key_length))) { return 0; }
 
     OSSL_PARAM *group = OSSL_PARAM_locate(params, OSSL_PKEY_PARAM_GROUP_NAME);
     OSSL_PARAM *encoded = OSSL_PARAM_locate(params, OSSL_PKEY_PARAM_ENCODED_PUBLIC_KEY);
