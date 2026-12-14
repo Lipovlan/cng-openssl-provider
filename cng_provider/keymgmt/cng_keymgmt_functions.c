@@ -107,6 +107,30 @@ wchar_t *get_key_name(T_CNG_KEYMGMT_KEYDATA *key) {
 }
 
 /**
+ * The OpenSSL name of the curve of a CNG public key blob
+ *
+ * The system imports an EC key from a PFX file without a provider hint as an ECDH key, which signs as well.
+ *
+ * @param magic Magic number in the header of the blob
+ * @return The name of the curve (a constant string), NULL for a curve that this provider does not support
+ */
+static const char *ec_curve_name_from_magic(ULONG magic) {
+    switch (magic) {
+        case BCRYPT_ECDSA_PUBLIC_P256_MAGIC:
+        case BCRYPT_ECDH_PUBLIC_P256_MAGIC:
+            return "prime256v1";
+        case BCRYPT_ECDSA_PUBLIC_P384_MAGIC:
+        case BCRYPT_ECDH_PUBLIC_P384_MAGIC:
+            return "secp384r1";
+        case BCRYPT_ECDSA_PUBLIC_P521_MAGIC:
+        case BCRYPT_ECDH_PUBLIC_P521_MAGIC:
+            return "secp521r1";
+        default:
+            return NULL;
+    }
+}
+
+/**
  * Whether an EC key is on one of the curves that this provider supports (P-256, P-384, P-521)
  *
  * @param key The key handle
@@ -121,12 +145,24 @@ static int ec_curve_is_supported(NCRYPT_KEY_HANDLE key) {
     int supported = 0;
     if (NCryptExportKey(key, 0, BCRYPT_ECCPUBLIC_BLOB, NULL, blob, size, &received_size, 0) == ERROR_SUCCESS
         && received_size >= sizeof(BCRYPT_ECCKEY_BLOB)) {
-        ULONG magic = ((BCRYPT_ECCKEY_BLOB *) blob)->dwMagic;
-        supported = magic == BCRYPT_ECDSA_PUBLIC_P256_MAGIC || magic == BCRYPT_ECDSA_PUBLIC_P384_MAGIC
-                    || magic == BCRYPT_ECDSA_PUBLIC_P521_MAGIC;
+        supported = ec_curve_name_from_magic(((BCRYPT_ECCKEY_BLOB *) blob)->dwMagic) != NULL;
     }
     free(blob);
     return supported;
+}
+
+/**
+ * Whether the usage of a key allows signing
+ *
+ * @param key The key handle
+ * @return One if it does, zero if it does not or cannot be read
+ */
+static int key_may_sign(NCRYPT_KEY_HANDLE key) {
+    DWORD usage, size;
+    if (NCryptGetProperty(key, NCRYPT_KEY_USAGE_PROPERTY, (PBYTE) &usage, sizeof(usage), &size, 0) != ERROR_SUCCESS) {
+        return 0;
+    }
+    return (usage & NCRYPT_ALLOW_SIGNING_FLAG) != 0;
 }
 
 /**
@@ -147,6 +183,8 @@ T_CNG_KEY_TYPE cng_key_type_from_handle(NCRYPT_KEY_HANDLE key) {
     if (ss == ERROR_SUCCESS) {
         if (!wcscmp(group, NCRYPT_RSA_ALGORITHM_GROUP)) { type = CNG_KEY_TYPE_RSA; }
         else if (!wcscmp(group, NCRYPT_ECDSA_ALGORITHM_GROUP) && ec_curve_is_supported(key)) {
+            type = CNG_KEY_TYPE_EC;
+        } else if (!wcscmp(group, NCRYPT_ECDH_ALGORITHM_GROUP) && ec_curve_is_supported(key) && key_may_sign(key)) {
             type = CNG_KEY_TYPE_EC;
         }
     }
@@ -470,20 +508,11 @@ static int export_ec_public_key(T_CNG_KEYMGMT_KEYDATA *key, const char **group_n
         free(blob);
         return 0;
     }
-    switch (header->dwMagic) {
-        case BCRYPT_ECDSA_PUBLIC_P256_MAGIC:
-            *group_name = "prime256v1";
-            break;
-        case BCRYPT_ECDSA_PUBLIC_P384_MAGIC:
-            *group_name = "secp384r1";
-            break;
-        case BCRYPT_ECDSA_PUBLIC_P521_MAGIC:
-            *group_name = "secp521r1";
-            break;
-        default:
-            /* Other curves, for example the ones that Windows names generic */
-            free(blob);
-            return 0;
+    *group_name = ec_curve_name_from_magic(header->dwMagic);
+    if (*group_name == NULL) {
+        /* Other curves, for example the ones that Windows names generic */
+        free(blob);
+        return 0;
     }
     /* CNG gives X and Y as big-endian numbers of equal length, which is the order of the uncompressed point */
     *point_size = 1 + 2 * (size_t) header->cbKey;
