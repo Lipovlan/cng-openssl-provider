@@ -9,6 +9,9 @@
 
 struct cng_test_identity {
     WCHAR key_name[80];
+    WCHAR provider_name[80];
+    /* Zero for a CNG key storage provider, else the type of the legacy CSP that holds the key */
+    DWORD provider_type;
     int machine;
     DWORD location;
     unsigned char fingerprint[CNG_TEST_FINGERPRINT_SIZE];
@@ -27,6 +30,9 @@ static const struct {
     {BCRYPT_ECDSA_P256_ALGORITHM, 0, NULL, szOID_ECDSA_SHA256},
     {BCRYPT_ECDSA_P384_ALGORITHM, 0, NULL, szOID_ECDSA_SHA384},
     {BCRYPT_ECDSA_P521_ALGORITHM, 0, NULL, szOID_ECDSA_SHA512},
+    {BCRYPT_ECDSA_ALGORITHM, 0, L"nistP256", szOID_ECDSA_SHA256},
+    {BCRYPT_ECDSA_ALGORITHM, 0, L"nistP384", szOID_ECDSA_SHA384},
+    {BCRYPT_ECDSA_ALGORITHM, 0, L"nistP521", szOID_ECDSA_SHA512},
     {BCRYPT_ECDSA_ALGORITHM, 0, L"secP256k1", szOID_ECDSA_SHA256},
 };
 
@@ -35,7 +41,8 @@ static HCERTSTORE open_my_store(DWORD location) {
 }
 
 static int open_key(const cng_test_identity *identity, NCRYPT_PROV_HANDLE *provider, NCRYPT_KEY_HANDLE *key) {
-    if (NCryptOpenStorageProvider(provider, MS_KEY_STORAGE_PROVIDER, 0) != ERROR_SUCCESS) { return 0; }
+    if (identity->provider_type != 0) { return 0; }
+    if (NCryptOpenStorageProvider(provider, identity->provider_name, 0) != ERROR_SUCCESS) { return 0; }
     DWORD flags = identity->machine ? NCRYPT_MACHINE_KEY_FLAG : 0;
     if (NCryptOpenKey(*provider, key, identity->key_name, 0, flags) != ERROR_SUCCESS) {
         NCryptFreeObject(*provider);
@@ -44,10 +51,11 @@ static int open_key(const cng_test_identity *identity, NCRYPT_PROV_HANDLE *provi
     return 1;
 }
 
-cng_test_identity *cng_test_identity_create(enum cng_test_key_type type, int machine) {
+static cng_test_identity *identity_create(enum cng_test_key_type type, int machine, int exportable) {
     static LONG counter = 0;
     cng_test_identity *identity = calloc(1, sizeof(*identity));
     if (identity == NULL) { return NULL; }
+    wcscpy_s(identity->provider_name, 80, MS_KEY_STORAGE_PROVIDER);
     identity->machine = machine;
     identity->location = machine ? CERT_SYSTEM_STORE_LOCAL_MACHINE : CERT_SYSTEM_STORE_CURRENT_USER;
     swprintf_s(identity->key_name, 80, L"cng-provider-test-%08lx-%08lx-%ld", GetCurrentProcessId(), GetTickCount(),
@@ -73,6 +81,11 @@ cng_test_identity *cng_test_identity_create(enum cng_test_key_type type, int mac
                               (DWORD) ((wcslen(kinds[type].curve) + 1) * sizeof(WCHAR)), 0) != ERROR_SUCCESS) {
             goto end;
         }
+    }
+    if (exportable) {
+        DWORD policy = NCRYPT_ALLOW_EXPORT_FLAG | NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG;
+        if (NCryptSetProperty(key, NCRYPT_EXPORT_POLICY_PROPERTY, (PBYTE) &policy, sizeof(policy), NCRYPT_PERSIST_FLAG)
+            != ERROR_SUCCESS) { goto end; }
     }
     if (NCryptFinalizeKey(key, NCRYPT_SILENT_FLAG) != ERROR_SUCCESS) { goto end; }
 
@@ -142,6 +155,75 @@ end:
     return identity;
 }
 
+cng_test_identity *cng_test_identity_create(enum cng_test_key_type type, int machine) {
+    return identity_create(type, machine, 0);
+}
+
+cng_test_identity *cng_test_identity_create_from_pfx(enum cng_test_key_type type, int machine) {
+    cng_test_identity *source = identity_create(type, machine, 1);
+    cng_test_identity *identity = NULL;
+    HCERTSTORE memory_store = NULL, imported = NULL, store = NULL;
+    CRYPT_DATA_BLOB pfx = {0, NULL};
+    PCCERT_CONTEXT cert = NULL;
+    CRYPT_KEY_PROV_INFO *info = NULL;
+    static const WCHAR password[] = L"test";
+    int ok = 0;
+
+    if (source == NULL) { return NULL; }
+    memory_store = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+    if (memory_store == NULL) { goto end; }
+    if (!CertAddCertificateContextToStore(memory_store, source->cert, CERT_STORE_ADD_ALWAYS, NULL)) { goto end; }
+    if (!PFXExportCertStoreEx(memory_store, &pfx, password, NULL, EXPORT_PRIVATE_KEYS)) { goto end; }
+    pfx.pbData = malloc(pfx.cbData);
+    if (pfx.pbData == NULL) { goto end; }
+    if (!PFXExportCertStoreEx(memory_store, &pfx, password, NULL, EXPORT_PRIVATE_KEYS)) { goto end; }
+
+    /* The key and the certificate that were made are removed, only the file is left */
+    cng_test_identity_destroy(source);
+    source = NULL;
+
+    imported = PFXImportCertStore(&pfx, password, machine ? CRYPT_MACHINE_KEYSET : CRYPT_USER_KEYSET);
+    if (imported == NULL) { goto end; }
+    cert = CertEnumCertificatesInStore(imported, NULL);
+    if (cert == NULL) { goto end; }
+
+    identity = calloc(1, sizeof(*identity));
+    if (identity == NULL) { goto end; }
+    identity->machine = machine;
+    identity->location = machine ? CERT_SYSTEM_STORE_LOCAL_MACHINE : CERT_SYSTEM_STORE_CURRENT_USER;
+
+    DWORD info_size = 0;
+    if (!CertGetCertificateContextProperty(cert, CERT_KEY_PROV_INFO_PROP_ID, NULL, &info_size)) { goto end; }
+    info = malloc(info_size);
+    if (info == NULL) { goto end; }
+    if (!CertGetCertificateContextProperty(cert, CERT_KEY_PROV_INFO_PROP_ID, info, &info_size)) { goto end; }
+    wcscpy_s(identity->key_name, 80, info->pwszContainerName);
+    wcscpy_s(identity->provider_name, 80, info->pwszProvName);
+    identity->provider_type = info->dwProvType;
+
+    store = open_my_store(identity->location);
+    if (store == NULL) { goto end; }
+    if (!CertAddCertificateContextToStore(store, cert, CERT_STORE_ADD_REPLACE_EXISTING, &identity->cert)) { goto end; }
+    DWORD hash_size = CNG_TEST_FINGERPRINT_SIZE;
+    if (!CertGetCertificateContextProperty(identity->cert, CERT_SHA256_HASH_PROP_ID, identity->fingerprint,
+                                           &hash_size)) { goto end; }
+    ok = 1;
+
+end:
+    free(info);
+    free(pfx.pbData);
+    if (cert != NULL) { CertFreeCertificateContext(cert); }
+    if (imported != NULL) { CertCloseStore(imported, 0); }
+    if (store != NULL) { CertCloseStore(store, 0); }
+    if (memory_store != NULL) { CertCloseStore(memory_store, 0); }
+    cng_test_identity_destroy(source);
+    if (!ok) {
+        cng_test_identity_destroy(identity);
+        return NULL;
+    }
+    return identity;
+}
+
 const unsigned char *cng_test_identity_fingerprint(const cng_test_identity *identity) {
     return identity->fingerprint;
 }
@@ -160,7 +242,16 @@ const unsigned char *cng_test_identity_der(const cng_test_identity *identity, un
 void cng_test_identity_delete_key(cng_test_identity *identity) {
     NCRYPT_PROV_HANDLE provider;
     NCRYPT_KEY_HANDLE key;
-    if (identity->key_deleted || !open_key(identity, &provider, &key)) { return; }
+    if (identity->key_deleted) { return; }
+    if (identity->provider_type != 0) {
+        /* A key of a legacy provider is deleted by deleting its key set */
+        HCRYPTPROV csp;
+        CryptAcquireContextW(&csp, identity->key_name, identity->provider_name, identity->provider_type,
+                             CRYPT_DELETEKEYSET | CRYPT_SILENT | (identity->machine ? CRYPT_MACHINE_KEYSET : 0));
+        identity->key_deleted = 1;
+        return;
+    }
+    if (!open_key(identity, &provider, &key)) { return; }
     /* NCryptDeleteKey frees the handle when it succeeds */
     if (NCryptDeleteKey(key, 0) != ERROR_SUCCESS) { NCryptFreeObject(key); }
     NCryptFreeObject(provider);
