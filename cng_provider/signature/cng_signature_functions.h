@@ -44,6 +44,11 @@ OSSL_FUNC_signature_settable_ctx_params_fn cng_signature_settable_ctx_params;
 /*Ideally things above are the minimum for sending client certificate
  * Things below should be implemented in groups */
 
+/* The versions of the functions above for EC keys: ECDSA with the digest of the data, in the DER encoding */
+OSSL_FUNC_signature_digest_sign_final_fn cng_signature_digest_sign_final_ec;
+OSSL_FUNC_signature_set_ctx_params_fn cng_signature_set_ctx_params_ec;
+OSSL_FUNC_signature_settable_ctx_params_fn cng_signature_settable_ctx_params_ec;
+
 /* Functions for signing, _sign_init() initializes the context for the actual signature by _sign() */
 //OSSL_FUNC_signature_sign_init_fn cng_signature_sign_init;
 //OSSL_FUNC_signature_sign_fn cng_signature_sign;
@@ -77,6 +82,7 @@ OSSL_FUNC_signature_settable_ctx_params_fn cng_signature_settable_ctx_params;
 //OSSL_FUNC_signature_settable_ctx_md_params_fn cng_signature_settable_ctx_md_params;
 
 const OSSL_DISPATCH cng_signature_functions[9];
+const OSSL_DISPATCH cng_signature_ec_functions[9];
 static const OSSL_ALGORITHM cng_signature[] = {
         /*
          * The structure is as follows:
@@ -85,6 +91,7 @@ static const OSSL_ALGORITHM cng_signature[] = {
          * [actual function pointers], [optional description]
          */
         {"RSA:rsaEncryption", CNG_DEFAULT_ALG_PROPERTIES, cng_signature_functions, "CNG RSA signature functions"},
-        /* Other algorithm names include (but are not limited to) ED25519, ED448, EC:id-ecPublicKey, DSA, X25519 */
+        {"ECDSA", CNG_DEFAULT_ALG_PROPERTIES, cng_signature_ec_functions, "CNG ECDSA signature functions"},
+        /* Other algorithm names include (but are not limited to) ED25519, ED448, DSA, X25519 */
         {NULL, NULL, NULL}
 };

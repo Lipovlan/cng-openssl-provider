@@ -10,6 +10,7 @@
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/provider.h>
+#include <openssl/ssl.h>
 #include <openssl/store.h>
 #include <openssl/x509.h>
 
@@ -95,9 +96,9 @@ typedef struct {
 
 static const key_case rsa_2048 = {CNG_TEST_RSA_2048, "RSA", 2048, 256, NULL};
 static const key_case rsa_3072 = {CNG_TEST_RSA_3072, "RSA", 3072, 384, NULL};
-static const key_case p256 = {CNG_TEST_P256, "EC", 256, 72, "P-256"};
-static const key_case p384 = {CNG_TEST_P384, "EC", 384, 104, "P-384"};
-static const key_case p521 = {CNG_TEST_P521, "EC", 521, 139, "P-521"};
+static const key_case p256 = {CNG_TEST_P256, "EC", 256, 72, "prime256v1"};
+static const key_case p384 = {CNG_TEST_P384, "EC", 384, 104, "secp384r1"};
+static const key_case p521 = {CNG_TEST_P521, "EC", 521, 139, "secp521r1"};
 
 static int fingerprint_lookup(const key_case *kc, int machine) {
     int result = TEST_PASS;
@@ -244,6 +245,203 @@ end:
     return result;
 }
 
+
+/* Sign with the key of the store, verify with the public key of the certificate in the default provider */
+static int sign_and_verify(const key_case *kc, const char *digest, int machine) {
+    int result = TEST_PASS;
+    static const unsigned char part1[] = "The data to be signed, ";
+    static const unsigned char part2[] = "in two parts.";
+    char hex[2 * CNG_TEST_FINGERPRINT_SIZE + 1];
+    char uri[160];
+    loaded l = {0};
+    cng_test_identity *identity = NULL;
+    EVP_MD_CTX *sign_ctx = NULL, *verify_ctx = NULL;
+    unsigned char *signature = NULL;
+    size_t signature_size = 0;
+
+    if (machine && !cng_test_is_admin()) { return TEST_SKIP; }
+    identity = cng_test_identity_create(kc->type, machine);
+    CHECK(identity != NULL);
+    cng_test_identity_fingerprint_hex(identity, hex);
+    make_uri(uri, sizeof(uri), machine ? "localmachine" : "currentuser", hex);
+    CHECK(load_store(uri, &l));
+    CHECK(l.pkey != NULL);
+
+    sign_ctx = EVP_MD_CTX_new();
+    CHECK(sign_ctx != NULL);
+    CHECK(EVP_DigestSignInit_ex(sign_ctx, NULL, digest, NULL, NULL, l.pkey, NULL) == 1);
+    CHECK(EVP_DigestSignUpdate(sign_ctx, part1, sizeof(part1) - 1) == 1);
+    CHECK(EVP_DigestSignUpdate(sign_ctx, part2, sizeof(part2) - 1) == 1);
+    CHECK(EVP_DigestSignFinal(sign_ctx, NULL, &signature_size) == 1);
+    CHECK(signature_size >= 8);
+    signature = OPENSSL_malloc(signature_size);
+    CHECK(signature != NULL);
+    CHECK(EVP_DigestSignFinal(sign_ctx, signature, &signature_size) == 1);
+
+    verify_ctx = EVP_MD_CTX_new();
+    CHECK(verify_ctx != NULL);
+    CHECK(EVP_DigestVerifyInit_ex(verify_ctx, NULL, digest, NULL, "provider=default", X509_get0_pubkey(l.cert),
+                                  NULL) == 1);
+    CHECK(EVP_DigestVerifyUpdate(verify_ctx, part1, sizeof(part1) - 1) == 1);
+    CHECK(EVP_DigestVerifyUpdate(verify_ctx, part2, sizeof(part2) - 1) == 1);
+    CHECK(EVP_DigestVerifyFinal(verify_ctx, signature, signature_size) == 1);
+    EVP_MD_CTX_free(verify_ctx);
+    verify_ctx = NULL;
+
+    /* The signature does not verify with other data */
+    verify_ctx = EVP_MD_CTX_new();
+    CHECK(verify_ctx != NULL);
+    CHECK(EVP_DigestVerifyInit_ex(verify_ctx, NULL, digest, NULL, "provider=default", X509_get0_pubkey(l.cert),
+                                  NULL) == 1);
+    CHECK(EVP_DigestVerifyUpdate(verify_ctx, part1, sizeof(part1) - 1) == 1);
+    CHECK(EVP_DigestVerifyFinal(verify_ctx, signature, signature_size) != 1);
+    ERR_clear_error();
+
+end:
+    EVP_MD_CTX_free(sign_ctx);
+    EVP_MD_CTX_free(verify_ctx);
+    OPENSSL_free(signature);
+    loaded_free(&l);
+    cng_test_identity_destroy(identity);
+    return result;
+}
+
+#define SIGN_TEST(name, kc, digest, machine) \
+    static int test_sign_##name(void) { return sign_and_verify(&kc, digest, machine); }
+
+SIGN_TEST(rsa_2048_sha256, rsa_2048, "SHA256", 0)
+SIGN_TEST(rsa_2048_sha384, rsa_2048, "SHA384", 0)
+SIGN_TEST(rsa_2048_sha512, rsa_2048, "SHA512", 0)
+SIGN_TEST(rsa_3072_sha256, rsa_3072, "SHA256", 0)
+SIGN_TEST(p256_sha256, p256, "SHA256", 0)
+SIGN_TEST(p256_sha384, p256, "SHA384", 0)
+SIGN_TEST(p256_sha512, p256, "SHA512", 0)
+SIGN_TEST(p384_sha256, p384, "SHA256", 0)
+SIGN_TEST(p384_sha384, p384, "SHA384", 0)
+SIGN_TEST(p384_sha512, p384, "SHA512", 0)
+SIGN_TEST(p521_sha256, p521, "SHA256", 0)
+SIGN_TEST(p521_sha384, p521, "SHA384", 0)
+SIGN_TEST(p521_sha512, p521, "SHA512", 0)
+SIGN_TEST(p256_sha256_local_machine, p256, "SHA256", 1)
+SIGN_TEST(rsa_2048_sha256_local_machine, rsa_2048, "SHA256", 1)
+
+/* The data that a handshake is made of, one side of it */
+typedef struct {
+    cng_test_identity *identity;
+    loaded l;
+    SSL_CTX *ctx;
+    SSL *ssl;
+    int done;
+} side;
+
+static void side_free(side *x) {
+    SSL_free(x->ssl);
+    SSL_CTX_free(x->ctx);
+    loaded_free(&x->l);
+    cng_test_identity_destroy(x->identity);
+    memset(x, 0, sizeof(*x));
+}
+
+/* Create a certificate with its key in the store, load it through the provider and use it in a TLS context */
+static int side_setup(side *x, const SSL_METHOD *method, const key_case *kc, int machine, int version) {
+    char hex[2 * CNG_TEST_FINGERPRINT_SIZE + 1];
+    char uri[160];
+    x->identity = cng_test_identity_create(kc->type, machine);
+    if (x->identity == NULL) { return 0; }
+    cng_test_identity_fingerprint_hex(x->identity, hex);
+    make_uri(uri, sizeof(uri), machine ? "localmachine" : "currentuser", hex);
+    if (!load_store(uri, &x->l) || x->l.cert == NULL || x->l.pkey == NULL) { return 0; }
+    x->ctx = SSL_CTX_new(method);
+    if (x->ctx == NULL) { return 0; }
+    if (!SSL_CTX_set_min_proto_version(x->ctx, version) || !SSL_CTX_set_max_proto_version(x->ctx, version)) {
+        return 0;
+    }
+    if (SSL_CTX_use_certificate(x->ctx, x->l.cert) != 1) { return 0; }
+    if (SSL_CTX_use_PrivateKey(x->ctx, x->l.pkey) != 1) { return 0; }
+    if (SSL_CTX_check_private_key(x->ctx) != 1) { return 0; }
+    /* Both sides trust the certificate of the other one, which is self-signed */
+    SSL_CTX_set_verify(x->ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
+    x->ssl = SSL_new(x->ctx);
+    return x->ssl != NULL;
+}
+
+/* Returns 1 when the handshake step went on or finished, 0 on an error */
+static int handshake_step(side *x) {
+    if (x->done) { return 1; }
+    int r = SSL_do_handshake(x->ssl);
+    if (r == 1) {
+        x->done = 1;
+        return 1;
+    }
+    int error = SSL_get_error(x->ssl, r);
+    return error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE;
+}
+
+static int tls_handshake(const key_case *server_kc, const key_case *client_kc, int version, int machine) {
+    int result = TEST_PASS;
+    side server = {0}, client = {0};
+    BIO *server_bio = NULL, *client_bio = NULL;
+    char buffer[8];
+
+    if (machine && !cng_test_is_admin()) { return TEST_SKIP; }
+    CHECK(side_setup(&server, TLS_server_method(), server_kc, machine, version));
+    CHECK(side_setup(&client, TLS_client_method(), client_kc, 0, version));
+    CHECK(X509_STORE_add_cert(SSL_CTX_get_cert_store(server.ctx), client.l.cert) == 1);
+    CHECK(X509_STORE_add_cert(SSL_CTX_get_cert_store(client.ctx), server.l.cert) == 1);
+
+    CHECK(BIO_new_bio_pair(&server_bio, 0, &client_bio, 0) == 1);
+    SSL_set_bio(server.ssl, server_bio, server_bio);
+    SSL_set_bio(client.ssl, client_bio, client_bio);
+    server_bio = client_bio = NULL;
+    SSL_set_accept_state(server.ssl);
+    SSL_set_connect_state(client.ssl);
+
+    for (int i = 0; i < 100 && !(server.done && client.done); ++i) {
+        CHECK(handshake_step(&client));
+        CHECK(handshake_step(&server));
+    }
+    CHECK(server.done && client.done);
+    CHECK(SSL_version(client.ssl) == version);
+
+    /* Each side saw the certificate of the other, so both keys signed */
+    X509 *seen_by_client = SSL_get1_peer_certificate(client.ssl);
+    X509 *seen_by_server = SSL_get1_peer_certificate(server.ssl);
+    int same = seen_by_client != NULL && seen_by_server != NULL && X509_cmp(seen_by_client, server.l.cert) == 0
+               && X509_cmp(seen_by_server, client.l.cert) == 0;
+    X509_free(seen_by_client);
+    X509_free(seen_by_server);
+    CHECK(same);
+
+    /* Data goes through in both directions */
+    CHECK(SSL_write(client.ssl, "ping", 4) == 4);
+    CHECK(SSL_read(server.ssl, buffer, sizeof(buffer)) == 4 && memcmp(buffer, "ping", 4) == 0);
+    CHECK(SSL_write(server.ssl, "pong", 4) == 4);
+    CHECK(SSL_read(client.ssl, buffer, sizeof(buffer)) == 4 && memcmp(buffer, "pong", 4) == 0);
+
+end:
+    side_free(&server);
+    side_free(&client);
+    return result;
+}
+
+#define HANDSHAKE_TEST(name, server_kc, client_kc, version, machine) \
+    static int test_tls_##name(void) { return tls_handshake(&server_kc, &client_kc, version, machine); }
+
+HANDSHAKE_TEST(rsa_tls12, rsa_2048, rsa_2048, TLS1_2_VERSION, 0)
+HANDSHAKE_TEST(rsa_tls13, rsa_2048, rsa_2048, TLS1_3_VERSION, 0)
+HANDSHAKE_TEST(p256_tls12, p256, p256, TLS1_2_VERSION, 0)
+HANDSHAKE_TEST(p256_tls13, p256, p256, TLS1_3_VERSION, 0)
+HANDSHAKE_TEST(p384_tls12, p384, p384, TLS1_2_VERSION, 0)
+HANDSHAKE_TEST(p384_tls13, p384, p384, TLS1_3_VERSION, 0)
+HANDSHAKE_TEST(p521_tls12, p521, p521, TLS1_2_VERSION, 0)
+HANDSHAKE_TEST(p521_tls13, p521, p521, TLS1_3_VERSION, 0)
+HANDSHAKE_TEST(ec_server_rsa_client_tls13, p256, rsa_2048, TLS1_3_VERSION, 0)
+HANDSHAKE_TEST(rsa_server_ec_client_tls12, rsa_2048, p256, TLS1_2_VERSION, 0)
+HANDSHAKE_TEST(p256_tls13_machine_server, p256, p256, TLS1_3_VERSION, 1)
+HANDSHAKE_TEST(rsa_tls12_machine_server, rsa_2048, rsa_2048, TLS1_2_VERSION, 1)
+
+#define T(name) {#name, test_##name}
+
 static const struct {
     const char *name;
     int (*run)(void);
@@ -259,6 +457,14 @@ static const struct {
     {"fingerprint_not_found", test_fingerprint_not_found},
     {"fingerprint_malformed", test_fingerprint_malformed},
     {"fingerprint_with_certificate_without_key", test_fingerprint_with_certificate_without_key},
+    T(sign_rsa_2048_sha256), T(sign_rsa_2048_sha384), T(sign_rsa_2048_sha512), T(sign_rsa_3072_sha256),
+    T(sign_p256_sha256), T(sign_p256_sha384), T(sign_p256_sha512),
+    T(sign_p384_sha256), T(sign_p384_sha384), T(sign_p384_sha512),
+    T(sign_p521_sha256), T(sign_p521_sha384), T(sign_p521_sha512),
+    T(sign_p256_sha256_local_machine), T(sign_rsa_2048_sha256_local_machine),
+    T(tls_rsa_tls12), T(tls_rsa_tls13), T(tls_p256_tls12), T(tls_p256_tls13), T(tls_p384_tls12), T(tls_p384_tls13),
+    T(tls_p521_tls12), T(tls_p521_tls13), T(tls_ec_server_rsa_client_tls13), T(tls_rsa_server_ec_client_tls12),
+    T(tls_p256_tls13_machine_server), T(tls_rsa_tls12_machine_server),
 };
 
 int main(int argc, char **argv) {

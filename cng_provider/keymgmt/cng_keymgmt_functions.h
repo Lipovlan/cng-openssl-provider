@@ -88,6 +88,12 @@ typedef struct s_cng_keymgmt_keydata {
 /* Find out the kind of a Windows key from its algorithm group */
 T_CNG_KEY_TYPE cng_key_type_from_handle(NCRYPT_KEY_HANDLE key);
 
+/* The RSA modulus size or the size of the EC curve, in bits. Returns one on success, zero on error */
+int cng_get_key_length(T_CNG_KEYMGMT_KEYDATA *key, DWORD *key_length);
+
+/* The size of the DER encoding of the longest ECDSA signature of a curve */
+int cng_ecdsa_max_signature_size(DWORD curve_bits);
+
 const OSSL_DISPATCH cng_keymgmt_functions[11];
 const OSSL_DISPATCH cng_keymgmt_ec_functions[12];
 
