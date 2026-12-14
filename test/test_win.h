@@ -13,6 +13,10 @@ enum cng_test_key_type {
     CNG_TEST_P256,
     CNG_TEST_P384,
     CNG_TEST_P521,
+    /* The curves of P-256, P-384 and P-521 on a key made with the generic ECDSA algorithm */
+    CNG_TEST_P256_GENERIC,
+    CNG_TEST_P384_GENERIC,
+    CNG_TEST_P521_GENERIC,
     /* A curve that the provider does not support; the system may not have it, then creating the identity fails */
     CNG_TEST_SECP256K1
 };
@@ -22,6 +26,11 @@ typedef struct cng_test_identity cng_test_identity;
 /* Create a non-exportable key and a self-signed certificate for it in the MY store of the current user, or of the
  * local machine. Returns NULL on failure. */
 cng_test_identity *cng_test_identity_create(enum cng_test_key_type type, int machine);
+
+/* The same, but the key and the certificate come from a PFX file that is imported without the exportable flag, as an
+ * administrator imports a certificate that was issued elsewhere. The key is not made by this program, so the system
+ * decides which kind of key it is. Returns NULL on failure. */
+cng_test_identity *cng_test_identity_create_from_pfx(enum cng_test_key_type type, int machine);
 
 /* SHA-256 fingerprint of the certificate, binary and as 64 hexadecimal digits (plus the terminating zero) */
 const unsigned char *cng_test_identity_fingerprint(const cng_test_identity *identity);

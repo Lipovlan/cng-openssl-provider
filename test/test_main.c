@@ -10,9 +10,12 @@
 #ifdef _DEBUG
 #include <crtdbg.h>
 #endif
+#include <openssl/core_names.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/params.h>
 #include <openssl/provider.h>
+#include <openssl/rsa.h>
 #include <openssl/ssl.h>
 #include <openssl/store.h>
 #include <openssl/x509.h>
@@ -102,8 +105,23 @@ static const key_case rsa_3072 = {CNG_TEST_RSA_3072, "RSA", 3072, 384, NULL};
 static const key_case p256 = {CNG_TEST_P256, "EC", 256, 72, "prime256v1"};
 static const key_case p384 = {CNG_TEST_P384, "EC", 384, 104, "secp384r1"};
 static const key_case p521 = {CNG_TEST_P521, "EC", 521, 139, "secp521r1"};
+/* Keys made with the generic ECDSA algorithm and one of the three curves */
+static const key_case p256_generic = {CNG_TEST_P256_GENERIC, "EC", 256, 72, "prime256v1"};
+static const key_case p384_generic = {CNG_TEST_P384_GENERIC, "EC", 384, 104, "secp384r1"};
+static const key_case p521_generic = {CNG_TEST_P521_GENERIC, "EC", 521, 139, "secp521r1"};
 
-static int fingerprint_lookup(const key_case *kc, int machine) {
+/* Where the key and the certificate come from */
+enum source {
+    MADE,   /* created by this program, as a non-exportable key */
+    PFX     /* imported from a PFX file, as the system makes it */
+};
+
+static cng_test_identity *make_identity(const key_case *kc, int machine, enum source source) {
+    return source == PFX ? cng_test_identity_create_from_pfx(kc->type, machine)
+                         : cng_test_identity_create(kc->type, machine);
+}
+
+static int fingerprint_lookup(const key_case *kc, int machine, enum source source) {
     int result = TEST_PASS;
     char hex[2 * CNG_TEST_FINGERPRINT_SIZE + 1];
     char uri[160];
@@ -111,7 +129,7 @@ static int fingerprint_lookup(const key_case *kc, int machine) {
     cng_test_identity *identity = NULL;
 
     if (machine && !cng_test_is_admin()) { return TEST_SKIP; }
-    identity = cng_test_identity_create(kc->type, machine);
+    identity = make_identity(kc, machine, source);
     CHECK(identity != NULL);
     CHECK(!cng_test_key_is_exportable(identity));
 
@@ -138,13 +156,22 @@ end:
     return result;
 }
 
-static int test_fingerprint_rsa_2048_current_user(void) { return fingerprint_lookup(&rsa_2048, 0); }
-static int test_fingerprint_rsa_3072_current_user(void) { return fingerprint_lookup(&rsa_3072, 0); }
-static int test_fingerprint_rsa_local_machine(void) { return fingerprint_lookup(&rsa_2048, 1); }
-static int test_fingerprint_p256_current_user(void) { return fingerprint_lookup(&p256, 0); }
-static int test_fingerprint_p384_current_user(void) { return fingerprint_lookup(&p384, 0); }
-static int test_fingerprint_p521_current_user(void) { return fingerprint_lookup(&p521, 0); }
-static int test_fingerprint_p256_local_machine(void) { return fingerprint_lookup(&p256, 1); }
+static int test_fingerprint_rsa_2048_current_user(void) { return fingerprint_lookup(&rsa_2048, 0, MADE); }
+static int test_fingerprint_rsa_3072_current_user(void) { return fingerprint_lookup(&rsa_3072, 0, MADE); }
+static int test_fingerprint_rsa_local_machine(void) { return fingerprint_lookup(&rsa_2048, 1, MADE); }
+static int test_fingerprint_p256_current_user(void) { return fingerprint_lookup(&p256, 0, MADE); }
+static int test_fingerprint_p384_current_user(void) { return fingerprint_lookup(&p384, 0, MADE); }
+static int test_fingerprint_p521_current_user(void) { return fingerprint_lookup(&p521, 0, MADE); }
+static int test_fingerprint_p256_local_machine(void) { return fingerprint_lookup(&p256, 1, MADE); }
+static int test_fingerprint_p256_generic_current_user(void) { return fingerprint_lookup(&p256_generic, 0, MADE); }
+static int test_fingerprint_p384_generic_current_user(void) { return fingerprint_lookup(&p384_generic, 0, MADE); }
+static int test_fingerprint_p521_generic_current_user(void) { return fingerprint_lookup(&p521_generic, 0, MADE); }
+static int test_fingerprint_pfx_rsa_2048_current_user(void) { return fingerprint_lookup(&rsa_2048, 0, PFX); }
+static int test_fingerprint_pfx_p256_current_user(void) { return fingerprint_lookup(&p256, 0, PFX); }
+static int test_fingerprint_pfx_p384_current_user(void) { return fingerprint_lookup(&p384, 0, PFX); }
+static int test_fingerprint_pfx_p521_current_user(void) { return fingerprint_lookup(&p521, 0, PFX); }
+static int test_fingerprint_pfx_rsa_local_machine(void) { return fingerprint_lookup(&rsa_2048, 1, PFX); }
+static int test_fingerprint_pfx_p256_local_machine(void) { return fingerprint_lookup(&p256, 1, PFX); }
 
 static int test_fingerprint_upper_case(void) {
     int result = TEST_PASS;
@@ -250,7 +277,7 @@ end:
 
 
 /* Sign with the key of the store, verify with the public key of the certificate in the default provider */
-static int sign_and_verify(const key_case *kc, const char *digest, int machine) {
+static int sign_and_verify(const key_case *kc, const char *digest, int machine, enum source source) {
     int result = TEST_PASS;
     static const unsigned char part1[] = "The data to be signed, ";
     static const unsigned char part2[] = "in two parts.";
@@ -263,7 +290,7 @@ static int sign_and_verify(const key_case *kc, const char *digest, int machine) 
     size_t signature_size = 0;
 
     if (machine && !cng_test_is_admin()) { return TEST_SKIP; }
-    identity = cng_test_identity_create(kc->type, machine);
+    identity = make_identity(kc, machine, source);
     CHECK(identity != NULL);
     cng_test_identity_fingerprint_hex(identity, hex);
     make_uri(uri, sizeof(uri), machine ? "localmachine" : "currentuser", hex);
@@ -310,7 +337,9 @@ end:
 }
 
 #define SIGN_TEST(name, kc, digest, machine) \
-    static int test_sign_##name(void) { return sign_and_verify(&kc, digest, machine); }
+    static int test_sign_##name(void) { return sign_and_verify(&kc, digest, machine, MADE); }
+#define SIGN_PFX_TEST(name, kc, digest, machine) \
+    static int test_sign_##name(void) { return sign_and_verify(&kc, digest, machine, PFX); }
 
 SIGN_TEST(rsa_2048_sha256, rsa_2048, "SHA256", 0)
 SIGN_TEST(rsa_2048_sha384, rsa_2048, "SHA384", 0)
@@ -327,6 +356,103 @@ SIGN_TEST(p521_sha384, p521, "SHA384", 0)
 SIGN_TEST(p521_sha512, p521, "SHA512", 0)
 SIGN_TEST(p256_sha256_local_machine, p256, "SHA256", 1)
 SIGN_TEST(rsa_2048_sha256_local_machine, rsa_2048, "SHA256", 1)
+SIGN_TEST(rsa_3072_sha384, rsa_3072, "SHA384", 0)
+SIGN_TEST(rsa_3072_sha512, rsa_3072, "SHA512", 0)
+SIGN_TEST(p256_generic_sha256, p256_generic, "SHA256", 0)
+SIGN_TEST(p384_generic_sha384, p384_generic, "SHA384", 0)
+SIGN_TEST(p521_generic_sha512, p521_generic, "SHA512", 0)
+SIGN_PFX_TEST(pfx_rsa_2048_sha256, rsa_2048, "SHA256", 0)
+SIGN_PFX_TEST(pfx_p256_sha256, p256, "SHA256", 0)
+SIGN_PFX_TEST(pfx_p384_sha384, p384, "SHA384", 0)
+SIGN_PFX_TEST(pfx_p521_sha512, p521, "SHA512", 0)
+SIGN_PFX_TEST(pfx_p256_sha256_local_machine, p256, "SHA256", 1)
+
+/* How the padding and the salt length reach the provider */
+enum pss_params {
+    PSS_CTRL_CALLS,  /* EVP_PKEY_CTX_set_rsa_padding and _pss_saltlen, which OpenSSL translates to a string for the salt */
+    PSS_STRINGS,     /* parameters as the strings "pss" and "digest" */
+    PSS_INTEGERS     /* parameters as integers */
+};
+
+/* RSA-PSS, with the padding and the salt length given in the three ways. Verified in the default provider. */
+static int sign_pss(enum pss_params mode, int machine) {
+    int result = TEST_PASS;
+    static const unsigned char data[] = "The data to be signed with PSS padding.";
+    char hex[2 * CNG_TEST_FINGERPRINT_SIZE + 1];
+    char uri[160];
+    loaded l = {0};
+    cng_test_identity *identity = NULL;
+    EVP_MD_CTX *sign_ctx = NULL, *verify_ctx = NULL;
+    EVP_PKEY_CTX *pctx;
+    unsigned char *signature = NULL;
+    size_t signature_size = 0;
+
+    if (machine && !cng_test_is_admin()) { return TEST_SKIP; }
+    identity = cng_test_identity_create(CNG_TEST_RSA_2048, machine);
+    CHECK(identity != NULL);
+    cng_test_identity_fingerprint_hex(identity, hex);
+    make_uri(uri, sizeof(uri), machine ? "localmachine" : "currentuser", hex);
+    CHECK(load_store(uri, &l));
+    CHECK(l.pkey != NULL);
+
+    sign_ctx = EVP_MD_CTX_new();
+    CHECK(sign_ctx != NULL);
+    CHECK(EVP_DigestSignInit_ex(sign_ctx, &pctx, "SHA256", NULL, NULL, l.pkey, NULL) == 1);
+    if (mode == PSS_INTEGERS) {
+        int padding = RSA_PKCS1_PSS_PADDING;
+        int salt_length = 32;
+        OSSL_PARAM params[3];
+        params[0] = OSSL_PARAM_construct_int(OSSL_SIGNATURE_PARAM_PAD_MODE, &padding);
+        params[1] = OSSL_PARAM_construct_int(OSSL_SIGNATURE_PARAM_PSS_SALTLEN, &salt_length);
+        params[2] = OSSL_PARAM_construct_end();
+        CHECK(EVP_PKEY_CTX_set_params(pctx, params) == 1);
+    } else if (mode == PSS_STRINGS) {
+        OSSL_PARAM params[3];
+        params[0] = OSSL_PARAM_construct_utf8_string(OSSL_SIGNATURE_PARAM_PAD_MODE, (char *) OSSL_PKEY_RSA_PAD_MODE_PSS, 0);
+        params[1] = OSSL_PARAM_construct_utf8_string(OSSL_SIGNATURE_PARAM_PSS_SALTLEN,
+                                                     (char *) OSSL_PKEY_RSA_PSS_SALT_LEN_DIGEST, 0);
+        params[2] = OSSL_PARAM_construct_end();
+        CHECK(EVP_PKEY_CTX_set_params(pctx, params) == 1);
+    } else {
+        CHECK(EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_PKCS1_PSS_PADDING) == 1);
+        CHECK(EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, 32) == 1);
+    }
+    CHECK(EVP_DigestSign(sign_ctx, NULL, &signature_size, data, sizeof(data) - 1) == 1);
+    signature = OPENSSL_malloc(signature_size);
+    CHECK(signature != NULL);
+    CHECK(EVP_DigestSign(sign_ctx, signature, &signature_size, data, sizeof(data) - 1) == 1);
+
+    verify_ctx = EVP_MD_CTX_new();
+    CHECK(verify_ctx != NULL);
+    CHECK(EVP_DigestVerifyInit_ex(verify_ctx, &pctx, "SHA256", NULL, "provider=default", X509_get0_pubkey(l.cert),
+                                  NULL) == 1);
+    CHECK(EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_PKCS1_PSS_PADDING) == 1);
+    CHECK(EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, 32) == 1);
+    CHECK(EVP_DigestVerify(verify_ctx, signature, signature_size, data, sizeof(data) - 1) == 1);
+    EVP_MD_CTX_free(verify_ctx);
+    verify_ctx = NULL;
+
+    /* It is not a PKCS #1 v1.5 signature */
+    verify_ctx = EVP_MD_CTX_new();
+    CHECK(verify_ctx != NULL);
+    CHECK(EVP_DigestVerifyInit_ex(verify_ctx, NULL, "SHA256", NULL, "provider=default", X509_get0_pubkey(l.cert),
+                                  NULL) == 1);
+    CHECK(EVP_DigestVerify(verify_ctx, signature, signature_size, data, sizeof(data) - 1) != 1);
+    ERR_clear_error();
+
+end:
+    EVP_MD_CTX_free(sign_ctx);
+    EVP_MD_CTX_free(verify_ctx);
+    OPENSSL_free(signature);
+    loaded_free(&l);
+    cng_test_identity_destroy(identity);
+    return result;
+}
+
+static int test_sign_rsa_pss_ctrl_calls(void) { return sign_pss(PSS_CTRL_CALLS, 0); }
+static int test_sign_rsa_pss_integers(void) { return sign_pss(PSS_INTEGERS, 0); }
+static int test_sign_rsa_pss_strings(void) { return sign_pss(PSS_STRINGS, 0); }
+static int test_sign_rsa_pss_strings_local_machine(void) { return sign_pss(PSS_STRINGS, 1); }
 
 /* The data that a handshake is made of, one side of it */
 typedef struct {
@@ -630,6 +756,16 @@ static const struct {
     {"fingerprint_not_found", test_fingerprint_not_found},
     {"fingerprint_malformed", test_fingerprint_malformed},
     {"fingerprint_with_certificate_without_key", test_fingerprint_with_certificate_without_key},
+    T(fingerprint_p256_generic_current_user), T(fingerprint_p384_generic_current_user),
+    T(fingerprint_p521_generic_current_user),
+    T(fingerprint_pfx_rsa_2048_current_user), T(fingerprint_pfx_p256_current_user),
+    T(fingerprint_pfx_p384_current_user), T(fingerprint_pfx_p521_current_user),
+    T(fingerprint_pfx_rsa_local_machine), T(fingerprint_pfx_p256_local_machine),
+    T(sign_rsa_3072_sha384), T(sign_rsa_3072_sha512),
+    T(sign_p256_generic_sha256), T(sign_p384_generic_sha384), T(sign_p521_generic_sha512),
+    T(sign_pfx_rsa_2048_sha256), T(sign_pfx_p256_sha256), T(sign_pfx_p384_sha384), T(sign_pfx_p521_sha512),
+    T(sign_pfx_p256_sha256_local_machine),
+    T(sign_rsa_pss_ctrl_calls), T(sign_rsa_pss_integers), T(sign_rsa_pss_strings), T(sign_rsa_pss_strings_local_machine),
     T(sign_rsa_2048_sha256), T(sign_rsa_2048_sha384), T(sign_rsa_2048_sha512), T(sign_rsa_3072_sha256),
     T(sign_p256_sha256), T(sign_p256_sha384), T(sign_p256_sha512),
     T(sign_p384_sha256), T(sign_p384_sha384), T(sign_p384_sha512),
