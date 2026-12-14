@@ -11,9 +11,10 @@ The code is licensed under the MIT license, in case anybody would like to have e
 create an issue, and I'm going to try and find a solution.
 
 ## This providers functionality
-This provider allows retrieval of certificates and their associated RSA keys (other types will be skipped) stored in Windows system stores. Associated
-keys can be used to sign digests with SHA2-256, 386 and 512 using OpenSSL API (with the work being done by CNG so
-non-exportable private keys can be used as well).
+This provider allows retrieval of certificates and their associated RSA and EC keys (other key types will be skipped) stored in Windows system stores.
+EC keys on the curves P-256, P-384 and P-521 are supported, they are reported to OpenSSL as `prime256v1`, `secp384r1` and `secp521r1`. Associated
+keys can be used to sign digests with SHA2-256, 384 and 512 using OpenSSL API, with RSA (PKCS #1 v1.5 and PSS) or ECDSA (with the work being done by CNG so
+non-exportable private keys can be used as well), for example as the key of a TLS server or client.
 ## Usage of this provider
 To load this provider use the name `cng_provider` in either the `-provider` command line argument where supported or
 in `OSSL_PROVIDER_load()`. To maintain full functionality od OpenSSL, also load the `default` provider.
@@ -30,8 +31,14 @@ after the store name an optional store location can be specified by using the `@
 
 Currently supported are:
 ```
-currentmachine
+currentuser
 localmachine
+```
+
+After the store location a certificate can be selected by its SHA-256 fingerprint, written as 64 hexadecimal digits. The store
+then delivers only that certificate and its private key, whatever else the system store holds:
+```
+cng://MY@localmachine/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 ```
 
 ## Example commandline usage
@@ -41,6 +48,13 @@ openssl s_client -provider cng_provider -provider default -connect certificate-r
 ## Example in-code usage
 An example of how one might write code with this provider, that loads a specific certificate from the Windows store,
 can be found in the `client` folder.
+
+## Tests
+The tests create keys and certificates in the `MY` store of the current user and of the local machine (the latter only
+when run as administrator, otherwise those tests are skipped), use them through the provider, and delete them again.
+Run `ctest` in the build directory after building. The tests find the provider through `OPENSSL_MODULES`, which CTest sets,
+and, if OpenSSL is linked dynamically, the OpenSSL DLLs have to be in the `PATH`. Switch the tests off with
+`-DCNG_PROVIDER_BUILD_TESTS=OFF`.
 
 ## Prerequisites for usage: 
   * OpenSSL 3.0.0+ (should be 3.2.0 compatible as well)
@@ -87,6 +101,11 @@ cmake --build ./custom-build-directory --target client
 ```
 
 The install path is set in CMakeLists.txt with `CMAKE_INSTALL_PREFIX` variable.
+
+### Linking OpenSSL dynamically
+By default the provider is linked against static OpenSSL libraries. To link against the OpenSSL DLLs instead (for example
+OpenSSL built without `no-shared`, or a vcpkg installation), configure with `-DCNG_PROVIDER_STATIC_OPENSSL=OFF`. The provider
+then loads the same OpenSSL DLLs as the process that loads it.
 
 ### x86 compilation
 Make sure you compile OpenSSL in `x86` mode and have it installed. Use `amd64_x86` for `vcvarsall.bat` and `VC-WIN32` for `perl Configure`.

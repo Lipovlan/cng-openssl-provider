@@ -2,6 +2,8 @@
 #include <openssl/core_dispatch.h>
 #include "cng_signature_functions.h"
 #include <ntstatus.h>
+#include <stdlib.h>
+#include <openssl/ec.h>
 #include <openssl/rsa.h>
 #include <openssl/evp.h>
 #include "../../debug.h"
@@ -26,7 +28,7 @@ void *cng_signature_newctx(void *provctx, const char *propq) {
     sig_ctx->key = NULL;
     sig_ctx->propq = propq;
     sig_ctx->provctx = provctx;
-    sig_ctx->sign_hash_flags = 0;
+    sig_ctx->sign_hash_flags = BCRYPT_PAD_PKCS1;
     sig_ctx->pss_salt_len = 0;
     return sig_ctx;
 }
@@ -40,17 +42,20 @@ void *cng_signature_dupctx(void *ctx) {
     debug_printf("SIGNATURE> cng_signature_dupctx\n", DEBUG_TRACE, DEBUG_LEVEL);
     T_CNG_SIGNATURE_CTX *old_sig_ctx = ctx;
     T_CNG_SIGNATURE_CTX *new_sig_ctx = cng_signature_newctx(old_sig_ctx->provctx, old_sig_ctx->propq);
+    if (new_sig_ctx == NULL) { return NULL; }
 
     /* Copy hash handle */
     NTSTATUS s = BCryptDuplicateHash(old_sig_ctx->hash_handle, &new_sig_ctx->hash_handle, NULL, 0, 0);
-    if (s != STATUS_SUCCESS) { return NULL; }
+    if (s != STATUS_SUCCESS) {
+        free(new_sig_ctx);
+        return NULL;
+    }
 
     /* Copy Algorithm provider */
     new_sig_ctx->alg_identifier = old_sig_ctx->alg_identifier;
 
-    /* Copy key data */
-    new_sig_ctx->key = cng_keymgmt_dup(old_sig_ctx->key, OSSL_KEYMGMT_SELECT_ALL);
-    if (old_sig_ctx->key != NULL && new_sig_ctx->key == NULL) { return NULL; }
+    /* The key belongs to OpenSSL, which keeps it for as long as any context that uses it, so share it */
+    new_sig_ctx->key = old_sig_ctx->key;
 
     /* Copy information for BCryptSignHash */
     new_sig_ctx->sign_hash_flags = old_sig_ctx->sign_hash_flags;
@@ -193,13 +198,19 @@ int cng_signature_digest_sign_final(void *ctx, unsigned char *sig,
         /* Set correct padding */
         if (sig_ctx->sign_hash_flags == BCRYPT_PAD_PSS) {
             BCRYPT_PSS_PADDING_INFO *p = malloc(sizeof(BCRYPT_PSS_PADDING_INFO));
-            if (p == NULL){ return 0; }
+            if (p == NULL) {
+                free(hash_buffer);
+                return 0;
+            }
             p->pszAlgId = sig_ctx->alg_identifier;
             p->cbSalt = sig_ctx->pss_salt_len;
             padding_info = p;
         } else if (sig_ctx->sign_hash_flags == BCRYPT_PAD_PKCS1) {
             BCRYPT_PKCS1_PADDING_INFO *p = malloc(sizeof(BCRYPT_PKCS1_PADDING_INFO));
-            if (p == NULL){ return 0; }
+            if (p == NULL) {
+                free(hash_buffer);
+                return 0;
+            }
             p->pszAlgId = sig_ctx->alg_identifier;
             padding_info = p;
         } else {
@@ -216,6 +227,110 @@ int cng_signature_digest_sign_final(void *ctx, unsigned char *sig,
         free(hash_buffer);
         return (ss == ERROR_SUCCESS);
     }
+}
+
+/**
+ * Finish the ECDSA signature
+ *
+ * CNG returns the signature as the two numbers r and s, each as long as the order of the curve, one after the
+ * other. OpenSSL, and the TLS protocol, want the DER encoding of the sequence of the two integers.
+ *
+ * @param ctx Signature context
+ * @param sig Output buffer for the signature, or NULL to ask for its maximum size
+ * @param siglen Length of the signature
+ * @param sigsize Length of sig parameter buffer
+ * @return One on success, zero on failure
+ */
+int cng_signature_digest_sign_final_ec(void *ctx, unsigned char *sig, size_t *siglen, size_t sigsize) {
+    debug_printf("SIGNATURE> cng_signature_digest_sign_final_ec\n", DEBUG_TRACE, DEBUG_LEVEL);
+    T_CNG_SIGNATURE_CTX *sig_ctx = (T_CNG_SIGNATURE_CTX *) ctx;
+    DWORD curve_bits;
+    if (sig_ctx->key == NULL || !cng_get_key_length(sig_ctx->key, &curve_bits)) { return 0; }
+
+    if (sig == NULL) {
+        /* Caller wants to know how much memory he needs to allocate */
+        *siglen = (size_t) cng_ecdsa_max_signature_size(curve_bits);
+        return 1;
+    }
+
+    int ok = 0;
+    ULONG pcb_result;
+    DWORD hash_length;
+    unsigned char *hash_buffer = NULL;
+    unsigned char *raw_signature = NULL;
+    ECDSA_SIG *ecdsa_signature = NULL;
+    BIGNUM *r = NULL;
+    BIGNUM *s = NULL;
+
+    NTSTATUS status = BCryptGetProperty(sig_ctx->hash_handle, BCRYPT_HASH_LENGTH, (PUCHAR) &hash_length,
+                                        sizeof(hash_length), &pcb_result, 0);
+    if (status != STATUS_SUCCESS) { goto end; }
+    hash_buffer = malloc(hash_length);
+    if (hash_buffer == NULL) { goto end; }
+    status = BCryptFinishHash(sig_ctx->hash_handle, hash_buffer, hash_length, 0);
+    if (status != STATUS_SUCCESS) { goto end; }
+
+    DWORD order_size = (curve_bits + 7) / 8;
+    DWORD raw_size = 2 * order_size;
+    DWORD raw_length;
+    raw_signature = malloc(raw_size);
+    if (raw_signature == NULL) { goto end; }
+    SECURITY_STATUS ss = NCryptSignHash(sig_ctx->key->windows_key_handle, NULL, hash_buffer, hash_length,
+                                        raw_signature, raw_size, &raw_length, 0);
+    if (ss != ERROR_SUCCESS || raw_length != raw_size) { goto end; }
+
+    r = BN_bin2bn(raw_signature, (int) order_size, NULL);
+    s = BN_bin2bn(raw_signature + order_size, (int) order_size, NULL);
+    ecdsa_signature = ECDSA_SIG_new();
+    if (r == NULL || s == NULL || ecdsa_signature == NULL) { goto end; }
+    if (!ECDSA_SIG_set0(ecdsa_signature, r, s)) { goto end; }
+    /* The signature owns the numbers now */
+    r = NULL;
+    s = NULL;
+
+    int der_length = i2d_ECDSA_SIG(ecdsa_signature, NULL);
+    if (der_length <= 0 || (size_t) der_length > sigsize) { goto end; }
+    unsigned char *out = sig;
+    der_length = i2d_ECDSA_SIG(ecdsa_signature, &out);
+    if (der_length <= 0) { goto end; }
+    *siglen = (size_t) der_length;
+    ok = 1;
+
+end:
+    BN_free(r);
+    BN_free(s);
+    ECDSA_SIG_free(ecdsa_signature);
+    free(raw_signature);
+    free(hash_buffer);
+    return ok;
+}
+
+/* The parameters that can be set on an ECDSA signature: the digest and the properties of its fetch are
+ * handled by digest_sign_init() */
+const OSSL_PARAM *cng_signature_settable_ctx_params_ec(void *ctx, void *provctx) {
+    static OSSL_PARAM settable[] = {
+            OSSL_PARAM_utf8_string(OSSL_SIGNATURE_PARAM_DIGEST, NULL, 0),
+            OSSL_PARAM_utf8_string(OSSL_SIGNATURE_PARAM_PROPERTIES, NULL, 0),
+            OSSL_PARAM_END
+    };
+    return settable;
+}
+
+/**
+ * Set ECDSA signature context parameters
+ * @param ctx Signature context
+ * @param params Parameters to be set
+ * @return One on success, zero if a parameter is not one of the settable ones
+ */
+int cng_signature_set_ctx_params_ec(void *ctx, const OSSL_PARAM params[]) {
+    if (params == NULL) { return 1; }
+    for (const OSSL_PARAM *p = params; p->key != NULL; ++p) {
+        if (strcmp(p->key, OSSL_SIGNATURE_PARAM_DIGEST) != 0 && strcmp(p->key, OSSL_SIGNATURE_PARAM_PROPERTIES) != 0) {
+            debug_printf("SIGN> Setting unknown parameter on an EC signature!\n", DEBUG_ERROR, DEBUG_LEVEL);
+            return 0;
+        }
+    }
+    return 1;
 }
 
 /* Mandatory values for settable for RSA can be found here:
@@ -262,7 +377,7 @@ int cng_signature_set_ctx_params(void *ctx, const OSSL_PARAM params[]) {
             }
         } else if (p->data_type == OSSL_PARAM_UTF8_STRING) {
             if (!strcmp(p->data, OSSL_PKEY_RSA_PAD_MODE_PSS)) {
-
+                sig_ctx->sign_hash_flags = BCRYPT_PAD_PSS;
             } else if (!strcmp(p->data, OSSL_PKEY_RSA_PAD_MODE_PKCSV15)) {
                 sig_ctx->sign_hash_flags = BCRYPT_PAD_PKCS1;
             } else {
@@ -299,7 +414,14 @@ int cng_signature_set_ctx_params(void *ctx, const OSSL_PARAM params[]) {
                 debug_printf("SIGN> Automatic salt length detection not implemented!\n", DEBUG_ERROR, DEBUG_LEVEL);
                 return 0;
             } else {
-                return 0;
+                /* OpenSSL sends an explicit salt length as a decimal string */
+                char *end;
+                unsigned long value = strtoul(p->data, &end, 10);
+                if (end == p->data || *end != '\0' || value > 0x7fffffffUL) {
+                    debug_printf("SIGN> Unknown salt length requested as string!\n", DEBUG_ERROR, DEBUG_LEVEL);
+                    return 0;
+                }
+                sig_ctx->pss_salt_len = value;
             }
         } else {
             debug_printf("SIGN> Salt length received in unknown data type!\n", DEBUG_ERROR, DEBUG_LEVEL);
@@ -324,5 +446,18 @@ const OSSL_DISPATCH cng_signature_functions[] = {
         {OSSL_FUNC_SIGNATURE_DIGEST_SIGN_FINAL,   (void (*)(void)) cng_signature_digest_sign_final},
         {OSSL_FUNC_SIGNATURE_SET_CTX_PARAMS,      (void (*)(void)) cng_signature_set_ctx_params},
         {OSSL_FUNC_SIGNATURE_SETTABLE_CTX_PARAMS, (void (*)(void)) cng_signature_settable_ctx_params},
+        {0, NULL}
+};
+
+/* Functions we provide to the OpenSSL libraries for EC keys */
+const OSSL_DISPATCH cng_signature_ec_functions[] = {
+        {OSSL_FUNC_SIGNATURE_NEWCTX,              (void (*)(void)) cng_signature_newctx},
+        {OSSL_FUNC_SIGNATURE_DUPCTX,              (void (*)(void)) cng_signature_dupctx},
+        {OSSL_FUNC_SIGNATURE_FREECTX,             (void (*)(void)) cng_signature_freectx},
+        {OSSL_FUNC_SIGNATURE_DIGEST_SIGN_INIT,    (void (*)(void)) cng_signature_digest_sign_init},
+        {OSSL_FUNC_SIGNATURE_DIGEST_SIGN_UPDATE,  (void (*)(void)) cng_signature_digest_sign_update},
+        {OSSL_FUNC_SIGNATURE_DIGEST_SIGN_FINAL,   (void (*)(void)) cng_signature_digest_sign_final_ec},
+        {OSSL_FUNC_SIGNATURE_SET_CTX_PARAMS,      (void (*)(void)) cng_signature_set_ctx_params_ec},
+        {OSSL_FUNC_SIGNATURE_SETTABLE_CTX_PARAMS, (void (*)(void)) cng_signature_settable_ctx_params_ec},
         {0, NULL}
 };
