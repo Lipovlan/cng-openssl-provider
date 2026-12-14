@@ -216,7 +216,7 @@ int parse_uri_from_store_open(T_CNG_STORE_CTX *store_ctx, const char *uri) {
     store_ctx->store_location_flag = CERT_SYSTEM_STORE_CURRENT_USER;
 
     if (at_sign) {
-        char location[32] = { 0 };
+        char location[CNG_STORE_LOCATION_SIZE] = { 0 };
         size_t location_len = end - (at_sign + 1);
         if (location_len >= sizeof(location)) location_len = sizeof(location) - 1;
         strncpy(location, at_sign + 1, location_len);
@@ -459,6 +459,10 @@ int load_another_private_key(T_CNG_STORE_CTX *store_ctx, OSSL_CALLBACK *object_c
     if (!object_cb(privkey_params, object_cbarg)) {
         return 0;
     }
+
+    /* The callback made its own copy of the key */
+    NCryptFreeObject(store_ctx->key->windows_key_handle);
+    store_ctx->key->windows_key_handle = 0;
 
     if (store_ctx->has_fingerprint) {
         /* The key of the certificate selected by fingerprint is the only one */

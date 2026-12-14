@@ -14,6 +14,9 @@
 /* Size of the SHA-256 fingerprint a certificate can be selected by */
 #define CNG_FINGERPRINT_SIZE 32
 
+/* Size of the buffer for the store location in a URI */
+#define CNG_STORE_LOCATION_SIZE 32
+
 /*Basic store functions */
 OSSL_FUNC_store_open_fn cng_store_open;
 //OSSL_FUNC_store_attach_fn cng_store_attach;
