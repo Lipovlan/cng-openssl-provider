@@ -7,6 +7,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #ifdef _DEBUG
 #include <crtdbg.h>
 #endif
@@ -14,11 +15,13 @@
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/params.h>
+#include <openssl/pkcs12.h>
 #include <openssl/provider.h>
 #include <openssl/rsa.h>
 #include <openssl/ssl.h>
 #include <openssl/store.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 
 #include "test_win.h"
 
@@ -112,26 +115,102 @@ static const key_case p521_generic = {CNG_TEST_P521_GENERIC, "EC", 521, 139, "se
 
 /* Where the key and the certificate come from */
 enum source {
-    MADE,   /* created by this program, as a non-exportable key */
-    PFX     /* imported from a PFX file, as the system makes it */
+    MADE,           /* created by this program, as a non-exportable key */
+    PFX,            /* a PFX file that Windows exported, imported again */
+    ISSUED,         /* a PFX file made with OpenSSL, as a CA tool delivers it; the certificate may sign */
+    ISSUED_AGREE    /* the same, but the certificate may only agree on keys (key usage keyAgreement) */
 };
 
+/* A PFX file with a key and a self-signed certificate, made with OpenSSL. It has no hint which provider keeps the key. */
+static unsigned char *make_issued_pfx(const key_case *kc, int key_agreement, long *size) {
+    static int counter = 0;
+    unsigned char *der = NULL;
+    EVP_PKEY *pkey = NULL;
+    X509 *cert = NULL;
+    X509_NAME *name = NULL;
+    ASN1_BIT_STRING *usage = NULL;
+    PKCS12 *p12 = NULL;
+    char subject[64];
+    int ok = 0;
+
+    pkey = kc->group != NULL ? EVP_PKEY_Q_keygen(NULL, NULL, "EC", kc->group)
+                             : EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t) kc->bits);
+    cert = X509_new();
+    usage = ASN1_BIT_STRING_new();
+    if (pkey == NULL || cert == NULL || usage == NULL) { goto end; }
+    snprintf(subject, sizeof(subject), "cng-provider-test-issued-%ld-%d", (long) time(NULL), ++counter);
+    name = X509_get_subject_name(cert);
+    if (!X509_set_version(cert, 2) || !ASN1_INTEGER_set(X509_get_serialNumber(cert), (long) time(NULL) + counter)) {
+        goto end;
+    }
+    if (!X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (unsigned char *) subject, -1, -1, 0)) { goto end; }
+    if (!X509_set_issuer_name(cert, name)) { goto end; }
+    if (X509_gmtime_adj(X509_getm_notBefore(cert), -24 * 3600) == NULL
+        || X509_gmtime_adj(X509_getm_notAfter(cert), 365 * 24 * 3600) == NULL) { goto end; }
+    if (!X509_set_pubkey(cert, pkey)) { goto end; }
+    /* digitalSignature is bit 0, keyAgreement bit 4 */
+    if (!ASN1_BIT_STRING_set_bit(usage, key_agreement ? 4 : 0, 1)) { goto end; }
+    if (!X509_add1_ext_i2d(cert, NID_key_usage, usage, 1, 0)) { goto end; }
+    if (!X509_sign(cert, pkey, EVP_sha256())) { goto end; }
+    /* Triple DES is what the tools of the CAs use and what every Windows version imports */
+    p12 = PKCS12_create("test", "test", pkey, cert, NULL, NID_pbe_WithSHA1And3_Key_TripleDES_CBC,
+                        NID_pbe_WithSHA1And3_Key_TripleDES_CBC, PKCS12_DEFAULT_ITER, 1, 0);
+    if (p12 == NULL) { goto end; }
+    *size = i2d_PKCS12(p12, &der);
+    ok = *size > 0;
+
+end:
+    if (!ok) {
+        OPENSSL_free(der);
+        der = NULL;
+    }
+    PKCS12_free(p12);
+    ASN1_BIT_STRING_free(usage);
+    X509_free(cert);
+    EVP_PKEY_free(pkey);
+    return der;
+}
+
+static cng_test_identity *import_issued(const key_case *kc, int machine, int key_agreement) {
+    long size = 0;
+    unsigned char *pfx = make_issued_pfx(kc, key_agreement, &size);
+    cng_test_identity *identity = NULL;
+    if (pfx != NULL) { identity = cng_test_identity_import_pfx(pfx, (unsigned long) size, machine); }
+    OPENSSL_free(pfx);
+    return identity;
+}
+
 static cng_test_identity *make_identity(const key_case *kc, int machine, enum source source) {
-    return source == PFX ? cng_test_identity_create_from_pfx(kc->type, machine)
-                         : cng_test_identity_create(kc->type, machine);
+    switch (source) {
+        case PFX: return cng_test_identity_create_from_pfx(kc->type, machine);
+        case ISSUED: return import_issued(kc, machine, 0);
+        case ISSUED_AGREE: return import_issued(kc, machine, 1);
+        default: return cng_test_identity_create(kc->type, machine);
+    }
 }
 
 static int fingerprint_lookup(const key_case *kc, int machine, enum source source) {
     int result = TEST_PASS;
     char hex[2 * CNG_TEST_FINGERPRINT_SIZE + 1];
     char uri[160];
+    char how[200];
     loaded l = {0};
     cng_test_identity *identity = NULL;
 
     if (machine && !cng_test_is_admin()) { return TEST_SKIP; }
     identity = make_identity(kc, machine, source);
     CHECK(identity != NULL);
-    CHECK(!cng_test_key_is_exportable(identity));
+    if (cng_test_key_is_exportable(identity) != 0) {
+        cng_test_identity_describe(identity, how, sizeof(how));
+        fprintf(stderr, "The key of the identity is not known to refuse export: %s\n", how);
+        result = TEST_FAIL;
+        goto end;
+    }
+    if (source != MADE) {
+        /* Where the system has put the key depends on its version */
+        cng_test_identity_describe(identity, how, sizeof(how));
+        printf("  key: %s\n", how);
+    }
 
     cng_test_identity_fingerprint_hex(identity, hex);
     make_uri(uri, sizeof(uri), machine ? "localmachine" : "currentuser", hex);
@@ -172,6 +251,13 @@ static int test_fingerprint_pfx_p384_current_user(void) { return fingerprint_loo
 static int test_fingerprint_pfx_p521_current_user(void) { return fingerprint_lookup(&p521, 0, PFX); }
 static int test_fingerprint_pfx_rsa_local_machine(void) { return fingerprint_lookup(&rsa_2048, 1, PFX); }
 static int test_fingerprint_pfx_p256_local_machine(void) { return fingerprint_lookup(&p256, 1, PFX); }
+static int test_fingerprint_issued_rsa_2048_current_user(void) { return fingerprint_lookup(&rsa_2048, 0, ISSUED); }
+static int test_fingerprint_issued_p256_current_user(void) { return fingerprint_lookup(&p256, 0, ISSUED); }
+static int test_fingerprint_issued_p384_current_user(void) { return fingerprint_lookup(&p384, 0, ISSUED); }
+static int test_fingerprint_issued_p521_current_user(void) { return fingerprint_lookup(&p521, 0, ISSUED); }
+static int test_fingerprint_issued_p256_key_agreement(void) { return fingerprint_lookup(&p256, 0, ISSUED_AGREE); }
+static int test_fingerprint_issued_rsa_local_machine(void) { return fingerprint_lookup(&rsa_2048, 1, ISSUED); }
+static int test_fingerprint_issued_p256_local_machine(void) { return fingerprint_lookup(&p256, 1, ISSUED); }
 
 static int test_fingerprint_upper_case(void) {
     int result = TEST_PASS;
@@ -275,6 +361,26 @@ end:
     return result;
 }
 
+/* A key of the ECDH group whose usage does not allow signing is left out, the certificate is delivered */
+static int test_fingerprint_ecdh_key_that_cannot_sign(void) {
+    int result = TEST_PASS;
+    loaded l = {0};
+    char hex[2 * CNG_TEST_FINGERPRINT_SIZE + 1];
+    char uri[160];
+    cng_test_identity *identity = cng_test_identity_create(CNG_TEST_P256_ECDH_NO_SIGNING, 0);
+
+    CHECK(identity != NULL);
+    cng_test_identity_fingerprint_hex(identity, hex);
+    make_uri(uri, sizeof(uri), "currentuser", hex);
+    CHECK(load_store(uri, &l));
+    CHECK(l.cert_count == 1 && l.key_count == 0);
+    CHECK(is_the_certificate(&l, identity));
+
+end:
+    loaded_free(&l);
+    cng_test_identity_destroy(identity);
+    return result;
+}
 
 /* Sign with the key of the store, verify with the public key of the certificate in the default provider */
 static int sign_and_verify(const key_case *kc, const char *digest, int machine, enum source source) {
@@ -366,6 +472,14 @@ SIGN_PFX_TEST(pfx_p256_sha256, p256, "SHA256", 0)
 SIGN_PFX_TEST(pfx_p384_sha384, p384, "SHA384", 0)
 SIGN_PFX_TEST(pfx_p521_sha512, p521, "SHA512", 0)
 SIGN_PFX_TEST(pfx_p256_sha256_local_machine, p256, "SHA256", 1)
+#define SIGN_SOURCE_TEST(name, kc, digest, machine, source) \
+    static int test_sign_##name(void) { return sign_and_verify(&kc, digest, machine, source); }
+SIGN_SOURCE_TEST(issued_rsa_2048_sha256, rsa_2048, "SHA256", 0, ISSUED)
+SIGN_SOURCE_TEST(issued_p256_sha256, p256, "SHA256", 0, ISSUED)
+SIGN_SOURCE_TEST(issued_p256_key_agreement_sha256, p256, "SHA256", 0, ISSUED_AGREE)
+SIGN_SOURCE_TEST(issued_p384_sha384, p384, "SHA384", 0, ISSUED)
+SIGN_SOURCE_TEST(issued_p521_sha512, p521, "SHA512", 0, ISSUED)
+SIGN_SOURCE_TEST(issued_p256_sha256_local_machine, p256, "SHA256", 1, ISSUED)
 
 /* How the padding and the salt length reach the provider */
 enum pss_params {
@@ -756,11 +870,18 @@ static const struct {
     {"fingerprint_not_found", test_fingerprint_not_found},
     {"fingerprint_malformed", test_fingerprint_malformed},
     {"fingerprint_with_certificate_without_key", test_fingerprint_with_certificate_without_key},
+    T(fingerprint_ecdh_key_that_cannot_sign),
     T(fingerprint_p256_generic_current_user), T(fingerprint_p384_generic_current_user),
     T(fingerprint_p521_generic_current_user),
     T(fingerprint_pfx_rsa_2048_current_user), T(fingerprint_pfx_p256_current_user),
     T(fingerprint_pfx_p384_current_user), T(fingerprint_pfx_p521_current_user),
     T(fingerprint_pfx_rsa_local_machine), T(fingerprint_pfx_p256_local_machine),
+    T(fingerprint_issued_rsa_2048_current_user), T(fingerprint_issued_p256_current_user),
+    T(fingerprint_issued_p384_current_user), T(fingerprint_issued_p521_current_user),
+    T(fingerprint_issued_p256_key_agreement), T(fingerprint_issued_rsa_local_machine),
+    T(fingerprint_issued_p256_local_machine),
+    T(sign_issued_rsa_2048_sha256), T(sign_issued_p256_sha256), T(sign_issued_p256_key_agreement_sha256),
+    T(sign_issued_p384_sha384), T(sign_issued_p521_sha512), T(sign_issued_p256_sha256_local_machine),
     T(sign_rsa_3072_sha384), T(sign_rsa_3072_sha512),
     T(sign_p256_generic_sha256), T(sign_p384_generic_sha384), T(sign_p521_generic_sha512),
     T(sign_pfx_rsa_2048_sha256), T(sign_pfx_p256_sha256), T(sign_pfx_p384_sha384), T(sign_pfx_p521_sha512),
