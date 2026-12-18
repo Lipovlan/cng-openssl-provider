@@ -1,4 +1,5 @@
 #include "cng_store_functions.h"
+#include <ctype.h>
 #include <ncrypt.h>
 #include "../../debug.h"
 
@@ -34,12 +35,109 @@ int initialize_windows_cert_store(T_CNG_STORE_CTX *store_ctx) {
 
 
 /**
+ * Helper function to find a certificate in the store by its SHA256 or SHA1 hex fingerprint.
+ *
+ * @param store Windows certificate store handle
+ * @param fingerprint_hex Hex-encoded SHA256 (64 chars) or SHA1 (40 chars) fingerprint string
+ * @return Matching PCCERT_CONTEXT or NULL on error / not found
+ */
+static PCCERT_CONTEXT find_cert_by_fingerprint(HCERTSTORE store, const char *fingerprint_hex) {
+    size_t hex_len = strlen(fingerprint_hex);
+    DWORD hash_size = 0;
+
+    if (hex_len == CNG_SHA256_HEX_LEN) {
+        hash_size = CNG_SHA256_HASH_SIZE;
+    }
+    else if (hex_len == CNG_SHA1_HEX_LEN) {
+        hash_size = CNG_SHA1_HASH_SIZE;
+    }
+    else {
+        debug_printf("STORE> Invalid fingerprint length (expected SHA256 or SHA1 hex string)\n", DEBUG_ERROR, DEBUG_LEVEL);
+        return NULL;
+    }
+
+    BYTE hash[CNG_SHA256_HASH_SIZE];
+    for (DWORD i = 0; i < hash_size; i++) {
+        if (!isxdigit((unsigned char)fingerprint_hex[2 * i]) ||
+            !isxdigit((unsigned char)fingerprint_hex[2 * i + 1])) {
+            debug_printf("STORE> Invalid hex character in fingerprint\n", DEBUG_ERROR, DEBUG_LEVEL);
+            return NULL;
+        }
+        unsigned int temp = 0;
+        if (sscanf_s(fingerprint_hex + 2 * i, "%02x", &temp) != 1) {
+            debug_printf("STORE> Failed to parse fingerprint hex byte\n", DEBUG_ERROR, DEBUG_LEVEL);
+            return NULL;
+        }
+        hash[i] = (BYTE)temp;
+    }
+
+    CRYPT_HASH_BLOB hashBlob;
+    hashBlob.pbData = hash;
+    hashBlob.cbData = hash_size;
+
+    if (hash_size == CNG_SHA1_HASH_SIZE) {
+        return CertFindCertificateInStore(
+            store,
+            X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+            0, CERT_FIND_SHA1_HASH, &hashBlob, NULL);
+    }
+
+#ifdef CERT_FIND_SHA256_HASH
+    PCCERT_CONTEXT cert = CertFindCertificateInStore(
+        store,
+        X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+        0, CERT_FIND_SHA256_HASH, &hashBlob, NULL);
+    if (cert != NULL || GetLastError() == CRYPT_E_NOT_FOUND) {
+        return cert;
+    }
+#endif
+
+    /* Fallback for older Windows versions / SDKs where CERT_FIND_SHA256_HASH is unavailable */
+    PCCERT_CONTEXT cert_ctx = NULL;
+    while ((cert_ctx = CertEnumCertificatesInStore(store, cert_ctx)) != NULL) {
+        BYTE cert_hash[CNG_SHA256_HASH_SIZE];
+        DWORD cert_hash_len = CNG_SHA256_HASH_SIZE;
+        if (CertGetCertificateContextProperty(cert_ctx, CERT_SHA256_HASH_PROP_ID, cert_hash, &cert_hash_len) &&
+            cert_hash_len == CNG_SHA256_HASH_SIZE &&
+            memcmp(cert_hash, hash, CNG_SHA256_HASH_SIZE) == 0) {
+            return cert_ctx;
+        }
+    }
+
+    return NULL;
+}
+
+
+/**
  * Helper function to load another certificate from windows store to our store management
  *
  * No return value, on error or when there are no more certificates we set the cert_store_eof to true
  * @param store_ctx Our providers store management context
  */
 void load_another_cert_from_store_into_context(T_CNG_STORE_CTX *store_ctx) {
+    if (store_ctx->target_fingerprint[0] != '\0') {
+        if (store_ctx->prev_cert_ctx != NULL) {
+            store_ctx->cert_store_eof = 1;
+            CertFreeCertificateContext(store_ctx->prev_cert_ctx);
+            store_ctx->prev_cert_ctx = NULL;
+            return;
+        }
+
+        store_ctx->prev_cert_ctx = find_cert_by_fingerprint(
+            store_ctx->windows_certificate_store,
+            store_ctx->target_fingerprint);
+
+        if (store_ctx->prev_cert_ctx) {
+            store_ctx->cert_store_eof = 0;
+            debug_printf("STORE> Exact certificate found via fingerprint.\n", DEBUG_TRACE, DEBUG_LEVEL);
+        }
+        else {
+            store_ctx->cert_store_eof = 1;
+            debug_printf("STORE> Certificate NOT found via fingerprint.\n", DEBUG_ERROR, DEBUG_LEVEL);
+        }
+        return;
+    }
+
     store_ctx->prev_cert_ctx = CertEnumCertificatesInStore(store_ctx->windows_certificate_store,
                                                            store_ctx->prev_cert_ctx);
     store_ctx->cert_store_eof = !store_ctx->prev_cert_ctx;
@@ -77,6 +175,49 @@ const char *get_key_algorithm_name(NCRYPT_KEY_HANDLE key) {
 }
 
 /**
+ * Helper function to acquire the CNG private key from the current certificate context.
+ *
+ * @param store_ctx Our providers store management context
+ * @return 1 on success, 0 on error
+ */
+static int cng_store_acquire_private_key(T_CNG_STORE_CTX *store_ctx) {
+    DWORD key_spec;
+    BOOL caller_must_free;
+    NCRYPT_KEY_HANDLE tmp_key_handle;
+    BOOL retval = CryptAcquireCertificatePrivateKey(store_ctx->prev_key_cert_ctx,
+                                                    CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG | CRYPT_ACQUIRE_SILENT_FLAG,
+                                                    NULL, &tmp_key_handle, &key_spec, &caller_must_free);
+    if (retval != TRUE) {
+        DWORD err = GetLastError();
+        char err_msg[256];
+        sprintf_s(err_msg, sizeof(err_msg), "STORE> ERROR: CryptAcquire failed! Error = 0x%08X\n", err);
+        debug_printf(err_msg, DEBUG_ERROR, DEBUG_LEVEL);
+        return 0;
+    }
+    if (key_spec != CERT_NCRYPT_KEY_SPEC || caller_must_free != TRUE) {
+        if (caller_must_free == TRUE) {
+            if (key_spec == CERT_NCRYPT_KEY_SPEC) {
+                NCryptFreeObject(tmp_key_handle);
+            }
+            else {
+                CryptReleaseContext(tmp_key_handle, 0);
+            }
+        }
+        return 0;
+    }
+
+    const char *keytype = get_key_algorithm_name(tmp_key_handle);
+    if (!keytype) {
+        debug_printf("STORE> Skipping non-RSA key\n", DEBUG_INFO, DEBUG_LEVEL);
+        NCryptFreeObject(tmp_key_handle);
+        return 0;
+    }
+
+    store_ctx->key->windows_key_handle = tmp_key_handle;
+    return 1;
+}
+
+/**
  * Helper function to load another private key from windows store to our store management
  *
  * No return value, on error or when there are no more certificates we set the priv_key_store_eof to true
@@ -85,6 +226,29 @@ const char *get_key_algorithm_name(NCRYPT_KEY_HANDLE key) {
  * @param store_ctx Our providers store management context
  */
 int load_another_privkey_from_store_into_context(T_CNG_STORE_CTX *store_ctx) {
+    if (store_ctx->target_fingerprint[0] != '\0') {
+        if (store_ctx->prev_key_cert_ctx != NULL) {
+            store_ctx->priv_key_store_eof = 1;
+            CertFreeCertificateContext(store_ctx->prev_key_cert_ctx);
+            store_ctx->prev_key_cert_ctx = NULL;
+            return 0;
+        }
+
+        store_ctx->prev_key_cert_ctx = find_cert_by_fingerprint(
+            store_ctx->windows_certificate_store,
+            store_ctx->target_fingerprint);
+
+        if (store_ctx->prev_key_cert_ctx) {
+            store_ctx->priv_key_store_eof = 0;
+            if (cng_store_acquire_private_key(store_ctx)) {
+                return 1;
+            }
+        }
+
+        store_ctx->priv_key_store_eof = 1;
+        return 0;
+    }
+
     while (!store_ctx->priv_key_store_eof) {
         store_ctx->prev_key_cert_ctx = CertEnumCertificatesInStore(store_ctx->windows_certificate_store,
                                                                    store_ctx->prev_key_cert_ctx);
@@ -94,26 +258,10 @@ int load_another_privkey_from_store_into_context(T_CNG_STORE_CTX *store_ctx) {
                          DEBUG_LEVEL);
             return 0;
         }
-        DWORD key_spec;
-        BOOL caller_must_free;
-        NCRYPT_KEY_HANDLE tmp_key_handle;
-        BOOL retval = CryptAcquireCertificatePrivateKey(store_ctx->prev_key_cert_ctx,
-                                                        CRYPT_ACQUIRE_PREFER_NCRYPT_KEY_FLAG,
-                                                        NULL, &tmp_key_handle, &key_spec, &caller_must_free);
-        if (retval != TRUE || key_spec != CERT_NCRYPT_KEY_SPEC || caller_must_free != TRUE) {
-            NCryptFreeObject(tmp_key_handle);
-            continue;
-        }
 
-        const char *keytype = get_key_algorithm_name(tmp_key_handle);
-        if (!keytype) {
-            debug_printf("STORE> Skipping non-RSA key\n", DEBUG_INFO, DEBUG_LEVEL);
-            NCryptFreeObject(tmp_key_handle);
-            continue;
+        if (cng_store_acquire_private_key(store_ctx)) {
+            return 1;
         }
-
-        store_ctx->key->windows_key_handle = tmp_key_handle;
-        return 1;
     }
     return 0;
 }
@@ -151,10 +299,10 @@ int parse_uri_from_store_open(T_CNG_STORE_CTX *store_ctx, const char *uri) {
     if (at_sign) {
         size_t name_len = at_sign - str;
         if (name_len >= sizeof(store_name)) name_len = sizeof(store_name) - 1;
-        strncpy(store_name, str, name_len);
+        strncpy_s(store_name, sizeof(store_name), str, name_len);
     }
     else {
-        strncpy(store_name, str, sizeof(store_name) - 1); // default to whole string
+        strncpy_s(store_name, sizeof(store_name), str, _TRUNCATE); // default to whole string
     }
 
     // Convert store name to uppercase for matching
@@ -180,15 +328,28 @@ int parse_uri_from_store_open(T_CNG_STORE_CTX *store_ctx, const char *uri) {
 
     if (at_sign) {
         const char* location = at_sign + 1;
-        if (_stricmp(location, "localmachine") == 0) {
+        const char* slash = strchr(location, '/');
+        size_t loc_len = slash ? (size_t)(slash - location) : strlen(location);
+
+        if (loc_len == strlen("localmachine") && _strnicmp(location, "localmachine", loc_len) == 0) {
             store_ctx->store_location_flag = CERT_SYSTEM_STORE_LOCAL_MACHINE;
         }
-        else if (_stricmp(location, "currentuser") == 0) {
+        else if (loc_len == strlen("currentuser") && _strnicmp(location, "currentuser", loc_len) == 0) {
             store_ctx->store_location_flag = CERT_SYSTEM_STORE_CURRENT_USER;
         }
         else {
             debug_printf("STORE> Unsupported store location in URI\n", DEBUG_ERROR, DEBUG_LEVEL);
             return 0;
+        }
+
+        if (slash && strlen(slash + 1) > 0) {
+            const char* fingerprint = slash + 1;
+            size_t fp_len = strlen(fingerprint);
+            if (fp_len != CNG_SHA256_HEX_LEN && fp_len != CNG_SHA1_HEX_LEN) {
+                debug_printf("STORE> Invalid fingerprint length in URI (expected SHA256 or SHA1 hex string)\n", DEBUG_ERROR, DEBUG_LEVEL);
+                return 0;
+            }
+            strncpy_s(store_ctx->target_fingerprint, sizeof(store_ctx->target_fingerprint), fingerprint, _TRUNCATE);
         }
     }
 
@@ -201,6 +362,7 @@ void init_store_ctx(T_CNG_STORE_CTX *store_ctx) {
     store_ctx->windows_system_store_name = NULL;
     store_ctx->priv_key_store_eof = 0;
     store_ctx->cert_store_eof = 0;
+    memset(store_ctx->target_fingerprint, 0, sizeof(store_ctx->target_fingerprint));
 }
 
 /**
@@ -319,11 +481,7 @@ void load_another_cert(T_CNG_STORE_CTX *store_ctx, OSSL_CALLBACK *object_cb, voi
             OSSL_PARAM_END
     };
     object_cb(cert_params, object_cbarg);
-    store_ctx->prev_cert_ctx = CertEnumCertificatesInStore(store_ctx->windows_certificate_store,
-                                                           store_ctx->prev_cert_ctx);
-    if (!store_ctx->prev_cert_ctx) {
-        store_ctx->cert_store_eof = 1;
-    }
+    load_another_cert_from_store_into_context(store_ctx);
 }
 
 /**

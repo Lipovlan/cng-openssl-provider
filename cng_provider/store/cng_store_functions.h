@@ -11,6 +11,11 @@
 #include "../cng_provider.h"
 #include "../keymgmt/cng_keymgmt_functions.h"
 
+#define CNG_SHA1_HASH_SIZE 20
+#define CNG_SHA1_HEX_LEN (CNG_SHA1_HASH_SIZE * 2)
+#define CNG_SHA256_HASH_SIZE 32
+#define CNG_SHA256_HEX_LEN (CNG_SHA256_HASH_SIZE * 2)
+
 /*Basic store functions */
 OSSL_FUNC_store_open_fn cng_store_open;
 //OSSL_FUNC_store_attach_fn cng_store_attach;
@@ -58,4 +63,7 @@ typedef struct cng_store_ctx {
 
     /* e.g.CERT_SYSTEM_STORE_CURRENT_USER or CERT_SYSTEM_STORE_LOCAL_MACHINE */ 
     DWORD store_location_flag; 
+
+    /* Optional SHA256 or SHA1 hex string from URI for direct certificate targeting */
+    char target_fingerprint[CNG_SHA256_HEX_LEN + 1];
 } T_CNG_STORE_CTX;

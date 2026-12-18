@@ -34,9 +34,16 @@ currentmachine
 localmachine
 ```
 
+An optional SHA256 (64 hex characters, recommended) or SHA1 (40 hex characters) fingerprint can be appended after the store location using `/`. When provided, the provider directly looks up that specific certificate instead of enumerating the entire store. For example:
+`cng://MY@localmachine/a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2`
+
 ## Example commandline usage
 ```
 openssl s_client -provider cng_provider -provider default -connect certificate-required-website.example.com:443 -cert cng://MY@currentuser
+```
+Directly targeting a certificate via SHA256 fingerprint:
+```
+openssl s_client -provider cng_provider -provider default -connect certificate-required-website.example.com:443 -cert cng://MY@localmachine/a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2
 ```
 ## Example in-code usage
 An example of how one might write code with this provider, that loads a specific certificate from the Windows store,
