@@ -481,11 +481,7 @@ void load_another_cert(T_CNG_STORE_CTX *store_ctx, OSSL_CALLBACK *object_cb, voi
             OSSL_PARAM_END
     };
     object_cb(cert_params, object_cbarg);
-    store_ctx->prev_cert_ctx = CertEnumCertificatesInStore(store_ctx->windows_certificate_store,
-                                                           store_ctx->prev_cert_ctx);
-    if (!store_ctx->prev_cert_ctx) {
-        store_ctx->cert_store_eof = 1;
-    }
+    load_another_cert_from_store_into_context(store_ctx);
 }
 
 /**
