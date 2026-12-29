@@ -1,4 +1,5 @@
 #include "cng_store_functions.h"
+#include <bcrypt.h>
 #include <ncrypt.h>
 #include "../../debug.h"
 
@@ -260,11 +261,39 @@ void init_store_ctx(T_CNG_STORE_CTX *store_ctx) {
  * @param store_ctx Our providers store management context
  * @return One on success, zero if there is no such certificate
  */
+#ifndef CERT_COMPARE_SHA256_HASH
+#define CERT_COMPARE_SHA256_HASH 22
+#endif
+#ifndef CERT_FIND_SHA256_HASH
+#define CERT_FIND_SHA256_HASH (CERT_COMPARE_SHA256_HASH << CERT_COMPARE_SHIFT)
+#endif
+
 static int select_certificate_by_fingerprint(T_CNG_STORE_CTX *store_ctx) {
     CRYPT_HASH_BLOB hash = { CNG_FINGERPRINT_SIZE, store_ctx->fingerprint };
     PCCERT_CONTEXT cert = CertFindCertificateInStore(store_ctx->windows_certificate_store,
                                                      X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0,
                                                      CERT_FIND_SHA256_HASH, &hash, NULL);
+    if (cert == NULL) {
+        /* Fallback for Windows 10 / Windows 11 <= 23H2 / Server 2016-2022 (< Build 26100)
+         * where crypt32.dll does not yet support CERT_FIND_SHA256_HASH. */
+        PCCERT_CONTEXT iter = NULL;
+        while ((iter = CertEnumCertificatesInStore(store_ctx->windows_certificate_store, iter)) != NULL) {
+            BYTE digest[CNG_FINGERPRINT_SIZE];
+            DWORD digest_len = sizeof(digest);
+            BOOL ok = CertGetCertificateContextProperty(iter, CERT_SHA256_HASH_PROP_ID, digest, &digest_len);
+            if (!ok || digest_len != CNG_FINGERPRINT_SIZE) {
+                digest_len = sizeof(digest);
+                ok = CryptHashCertificate2(BCRYPT_SHA256_ALGORITHM, 0, NULL,
+                                           iter->pbCertEncoded, iter->cbCertEncoded,
+                                           digest, &digest_len);
+            }
+            if (ok && digest_len == CNG_FINGERPRINT_SIZE &&
+                memcmp(digest, store_ctx->fingerprint, CNG_FINGERPRINT_SIZE) == 0) {
+                cert = iter;
+                break;
+            }
+        }
+    }
     if (cert == NULL) {
         debug_printf("STORE> No certificate with this fingerprint in the store\n", DEBUG_ERROR, DEBUG_LEVEL);
         return 0;
@@ -448,7 +477,7 @@ int load_another_private_key(T_CNG_STORE_CTX *store_ctx, OSSL_CALLBACK *object_c
             /* This can be a OSSL_OBJECT_PARAM_REFERENCE instead of OSSL_OBJECT_PARAM_DATA */
             OSSL_PARAM_int(OSSL_OBJECT_PARAM_TYPE, (int *) &object_type_pkey),
             /* When given the string length 0, OSSL_PARAM_utf8_string() figures out the real length */
-            OSSL_PARAM_utf8_string(OSSL_OBJECT_PARAM_DATA_TYPE, keytype, 0),
+            OSSL_PARAM_utf8_string(OSSL_OBJECT_PARAM_DATA_TYPE, (char *) keytype, 0),
             OSSL_PARAM_octet_string(OSSL_OBJECT_PARAM_REFERENCE, store_ctx->key, sizeof(T_CNG_KEYMGMT_KEYDATA)),
             /* Use this to send the private key directly as DER data, no need for signature algorithms later
              * OSSL_PARAM_octet_string(OSSL_OBJECT_PARAM_DATA, cng2_client_private_key_der,

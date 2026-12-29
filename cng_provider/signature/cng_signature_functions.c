@@ -146,7 +146,7 @@ int cng_signature_digest_sign_update(void *ctx,
     T_CNG_SIGNATURE_CTX *sig_ctx = (T_CNG_SIGNATURE_CTX *) ctx;
     /* Documentation states that pbInput will not be modified
      * https://learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcrypthashdata */
-    NTSTATUS s = BCryptHashData(sig_ctx->hash_handle, data, datalen, 0);
+    NTSTATUS s = BCryptHashData(sig_ctx->hash_handle, (PUCHAR) data, (ULONG) datalen, 0);
     return s == STATUS_SUCCESS;
 }
 
